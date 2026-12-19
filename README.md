@@ -8,8 +8,11 @@ Author: mukto
 
 ## Status
 
-Prototype `IslandProto` — v0.50 verified on tablet; v0.51 built, install and
-Batch 1 visual verification pending. This repository is the clean-room
+Prototype `IslandProto` — v0.59 installed on tablet (SM-X940). v0.58 fixed
+portrait expanded-card sizing and connecting-pill geometry; v0.59 fixes
+multi-window drag (portrait drop zones, long-press drag scheduling,
+expanded deep pull-down, popup task flags, visible failure toast).
+Drag-to-split/popup hands-on verification is still pending — not claimed. This repository is the clean-room
 reference implementation and design/test record for the ROM bake. Features are
 claimed done only when their acceptance test in
 [`docs/island-feature-master-list.md`](docs/island-feature-master-list.md)
@@ -39,7 +42,8 @@ hysteresis prevents activity thrash; rendering is diff-guarded.
 
 ## Layout
 
-- `src/app/islandproto/` — IslandService, NotifListener, MainActivity
+- `src/app/islandproto/` — IslandService, NotifListener, MainActivity,
+  IslandTile, BootReceiver
 - `AndroidManifest.xml`
 - `docs/island-native-rom-spec.md` — ROM bake specification
 - `docs/island-UI.md` — design system and waveform language
@@ -47,6 +51,10 @@ hysteresis prevents activity thrash; rendering is diff-guarded.
   segregated test batches
 - `docs/FEATURES.md` — liked / wanted / added / agreed
 - `docs/island-repo-audit-2026-12-19.md` — clean-room reference audit
+- `docs/island-repos-exhaustive-inventory-2026-12-19.md` — exhaustive
+  source-verified feature inventory of the reference repos
+- `docs/island-ui-options-audit-2026-12-19.md` — UI options audit
+- `docs/HANDOVER-2026-12-19.md` — full discussion/resources handover
 
 ## Build
 

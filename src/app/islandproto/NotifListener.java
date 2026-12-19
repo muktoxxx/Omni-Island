@@ -1,6 +1,7 @@
 package app.islandproto;
 
 import android.app.Notification;
+import android.app.NotificationManager;
 import android.graphics.Bitmap;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.Icon;
@@ -10,8 +11,14 @@ import android.service.notification.StatusBarNotification;
 
 public class NotifListener extends NotificationListenerService {
     static NotifListener inst;
-    void replayActive(){try{for(StatusBarNotification sbn:getActiveNotifications())onNotificationPosted(sbn);}catch(Exception ignored){}}
-    public void onListenerConnected() { inst=this; replayActive(); }
+    void replayActive(){try{StatusBarNotification[] all=getActiveNotifications();IslandService.unreadCount=all==null?0:all.length;for(StatusBarNotification sbn:all)onNotificationPosted(sbn);}catch(Exception ignored){}}
+    public void onListenerConnected() { inst=this;
+        // Auto-start after reinstall/update (service does not restart on
+        // its own): unless the user explicitly stopped the island.
+        if(IslandService.inst==null&&getSharedPreferences("island",MODE_PRIVATE).getBoolean("island_enabled",true)){
+            try{startForegroundService(new android.content.Intent(this,IslandService.class));}catch(Exception ignored){}
+        }
+        replayActive(); }
     public void onNotificationPosted(StatusBarNotification sbn) {
         if (IslandService.inst == null) return;
         String pkg = sbn.getPackageName();
@@ -30,7 +37,7 @@ public class NotifListener extends NotificationListenerService {
                 || chronoTag.contains("timer") || chronoTag.contains("stopwatch")
                 || e.getBoolean(Notification.EXTRA_SHOW_CHRONOMETER, false);
         if ((n.flags & Notification.FLAG_FOREGROUND_SERVICE) != 0
-                && !Notification.CATEGORY_NAVIGATION.equals(n.category)
+                && !Notification.CATEGORY_NAVIGATION.equals(n.category) && !Notification.CATEGORY_CALL.equals(n.category)
                 && !clockChrono) return; // Maps nav + Clock chrono are FGS
         if (!clockChrono && (Notification.CATEGORY_SERVICE.equals(n.category)
                 || Notification.CATEGORY_SYSTEM.equals(n.category)
@@ -85,8 +92,18 @@ public class NotifListener extends NotificationListenerService {
                 sbn.isOngoing(), n.contentIntent, icon, n.category,
                 prog, progMax, sub != null ? sub.toString() : null,
                 channel, chronoTag, n.when, sbn.getPostTime(),
-                showChrono, countDown, secondary, actLabels, actIntents, replyChoices, replyIntent, replyKey);
+                showChrono, countDown, secondary, actLabels, actIntents, replyChoices, replyIntent, replyKey,
+                e.getCharSequence(Notification.EXTRA_BIG_TEXT)!=null?e.getCharSequence(Notification.EXTRA_BIG_TEXT).toString():(text!=null?text.toString():null),
+                isSilent(sbn));
     }
+    boolean isSilent(StatusBarNotification sbn){
+        try{Ranking r=new Ranking();
+            if(getCurrentRanking()!=null&&getCurrentRanking().getRanking(sbn.getKey(),r))
+                return r.getImportance()<=NotificationManager.IMPORTANCE_LOW;
+        }catch(Exception ignored){}
+        return false;
+    }
+    public void onListenerDisconnected(){inst=null;}
     public void onNotificationRemoved(StatusBarNotification sbn) {
         if (IslandService.inst != null) IslandService.inst.removeNotif(sbn.getKey());
     }

@@ -1,5 +1,5 @@
 # Dynamic Island — Feature Master List + Testing Plan
-**Date:** 2026-12-19 · **Device:** TB375FC / SM-X940, Android 17, One UI 9.0 port · **Current build:** IslandProto v0.50 installed 2026-12-19 ~11:40 +03 (photo-compare verified, hands-on verdict owed) · **Next planned:** v0.51 = Batch 1 only (below)
+**Date:** 2026-12-19 · **Device:** TB375FC / SM-X940, Android 17, One UI 9.0 port · **Current build:** IslandProto v0.52 installed 2026-12-19 ~12:34 +03 (Batch1-2 repo features, screenshot evidence island-batch1-2-v0.52.png, hands-on verdict owed)
 **Rule (mukto, 2026-12-19):** stop iterating blind. Every feature below is listed once, with its source, exact acceptance test, perf budget and evidence required. A feature is **done only when its test passes on tablet with evidence** — screenshot/video checked then deleted (privacy), CPU/PSS measured, gggy ok/not in Review Loop doc. Fix one item at a time, mukto verdict before next.
 
 ## Sources consolidated
@@ -96,7 +96,7 @@
 | # | Item | Acceptance | v0.31 |
 |---|---|---|---|
 | G1 | Delete old APKs after install | Only current APK local+Download | Verified v0.31 |
-| G2 | GitHub repo `muktoxxx/Omni-Island` + feature list | Packet tap by mukto, then create/push | Packet ready, awaiting tap |
+| G2 | GitHub repo `muktoxxx/NowIsland` + feature list | Packet tap by mukto, then create/push | Packet ready, awaiting tap |
 | G3 | gggy loop: sample+checklist ok/not per build | Doc entry per build, weakest first | Ongoing |
 | G4 | Evidence photo/video every claim | No done without it | Ongoing, gaps marked above |
 
@@ -115,23 +115,23 @@ and refused, do not re-add silently.
 | # | Feature (source) | Acceptance test | Status |
 |---|---|---|---|
 | 1.1 | Photo-match remaining diffs: seek wave thickness/fill, card aspect on tablet landscape (mukto photos, v0.50 compare) | Side-by-side vs reference crops, same track state; diff note updated; no regression ghost/duplicate | v0.50 partial (vivid art, real cast glyph, hills halved verified); **v0.51 built, install pending tablet ADB port**, one item at a time |
-| 1.2 | Output label = real BT/route device name when system reports it, else app name/nothing — never guessed (Arnav honest-state idea; v0.50 diff) | BT earbuds connected: expanded top label = device name; disconnected: no fake device; screenshot both | **v0.51 built, install pending tablet ADB port** (data-unavailable fallback must be honest) |
-| 1.3 | Connecting glimpses: earbuds connect + name/battery, BT/headphone disconnect (ajitpal/Islandify) | Connect earbuds → peek once name (+battery if readable), shrink/clear; disconnect → glimpse or silent per switch; no polling loop added | **v0.51 built, install pending tablet ADB port** |
-| 1.4 | Offline / back-online, airplane, hotspot, NFC glimpses, each switchable (ajitpal) | Toggle each → peek once, auto-shrink; switch OFF → never shows; event-driven only, CPU gate | Planned (after 1.3 verdict) |
-| 1.5 | Charging label: fast/wireless only if system reports it; watts + ETA-to-target unchanged (Islandify) | Wired/wireless plug → label matches system; unreported → no label invented; %/watt/ETA single each | Planned |
-| 1.6 | +N badge on side bubble when >2 activities; see-all stacked view (ajitpal three-at-once) | Media+Maps+timer live → bubble +1, cycle reaches all; see-all gesture must not break no-long-press | **Decision** (gesture), badge planned |
-| 1.7 | Accessibility pass: 48dp targets, TalkBack labels, reduced-motion, large text (ajitpal) | TalkBack traverses pill/card actions; reduced-motion ON → no spring overshoot; font scale max → no overlap/truncation break | Planned |
+| 1.2 | Output label = real BT/route device name when system reports it, else app name/nothing — never guessed (Arnav honest-state idea; v0.50 diff) | BT earbuds connected: expanded top label = device name; disconnected: no fake device; screenshot both | v0.52 built: AudioManager route label BT/wired else app name; live BT device test owed |
+| 1.3 | Connecting glimpses: earbuds connect + name/battery, BT/headphone disconnect (ajitpal/Islandify) | Connect earbuds → peek once name (+battery if readable), shrink/clear; disconnect → glimpse or silent per switch; no polling loop added | v0.52 built: ACL/headset glimpse + battery extra if reported, toggle; live earbud test owed |
+| 1.4 | Offline / back-online, airplane, hotspot, NFC glimpses, each switchable (ajitpal) | Toggle each → peek once, auto-shrink; switch OFF → never shows; event-driven only, CPU gate | v0.52 built: network callback offline/online, airplane/hotspot/NFC broadcasts, toggles; live toggle tests owed (not disrupted ADB) |
+| 1.5 | Charging label: fast/wireless only if system reports it; watts + ETA-to-target unchanged (Islandify) | Wired/wireless plug → label matches system; unreported → no label invented; %/watt/ETA single each | v0.52: wireless label existing, Fast charging only measured >=15W; live fast/wireless owed |
+| 1.6 | +N badge on side bubble when >2 activities; see-all stacked view (ajitpal three-at-once) | Media+Maps+timer live → bubble +1, cycle reaches all; see-all gesture must not break no-long-press | v0.52 +N badge on bubble built; see-all gesture still decision |
+| 1.7 | Accessibility pass: 48dp targets, TalkBack labels, reduced-motion, large text (ajitpal) | TalkBack traverses pill/card actions; reduced-motion ON → no spring overshoot; font scale max → no overlap/truncation break | v0.52 partial: contentDescription, reduced-motion toggle/system scale; TalkBack/large-text live owed |
 | 1.8 | Media regression pack B1–B8 + A3/A4/A7 (existing tables) | Pill/expanded/seek/hills/controls/adaptive/foreground-hide screenshots, portrait+landscape, black vs frosted | v0.50 shipped; hands-on verdict owed, retest in Batch 1 gate |
 
 ### Batch 2 — Notification reply / actions
 | # | Feature (source) | Acceptance test | Status |
 |---|---|---|---|
-| 2.1 | Preview-then-decide: tap notification peek → full text in island, open-app explicit (ajitpal) | Message notif → peek → tap expands full text; tap card body rule unchanged for activities; no heads-up duplicate claim | Planned |
-| 2.2 | Inline reply with keyboard on island (Islandify/ajitpal) | Reply action notif → keyboard, send → delivered in app, island clears/shrinks; cancel → no send; keyboard does not cover card | Planned — core Batch 2 item |
-| 2.3 | Notification's own action buttons in card (Mark as read etc.) (Islandify) | Each action fires real PendingIntent once; actions absent → no fake buttons | Planned |
-| 2.4 | Message bubbles queue beside pill without stealing nav/media priority (Islandify) | Media playing + message arrives → bubble/peek per priority D7; reply/dismiss from bubble card | Planned |
-| 2.5 | Per-app notification block + silent/ongoing optional, default OFF (Islandify/ajitpal) | Blocked app never peeks; silent ON shows, OFF never; FGS/system/own still excluded always | Planned |
-| 2.6 | Lockscreen: hide message text, Now Bar untouched (ajitpal + F1) | Lock with message+media → no message text, Now Bar only | ROM (prototype: hide island on lock) |
+| 2.1 | Preview-then-decide: tap notification peek → full text in island, open-app explicit (ajitpal) | Message notif → peek → tap expands full text; tap card body rule unchanged for activities; no heads-up duplicate claim | v0.52 built: full big-text wrapped in expanded, lockscreen hides text; live message screenshot owed |
+| 2.2 | Inline reply with keyboard on island (Islandify/ajitpal) | Reply action notif → keyboard, send → delivered in app, island clears/shrinks; cancel → no send; keyboard does not cover card | v0.52 built: suggestion chips + Reply keyboard activity sends RemoteInput; live message send owed |
+| 2.3 | Notification's own action buttons in card (Mark as read etc.) (Islandify) | Each action fires real PendingIntent once; actions absent → no fake buttons | v0.52: own action chips fire PendingIntent (existing, verified code); live tap owed |
+| 2.4 | Message bubbles queue beside pill without stealing nav/media priority (Islandify) | Media playing + message arrives → bubble/peek per priority D7; reply/dismiss from bubble card | v0.52: message does not peek/steal when nav/media busy, bubble queue; live combo owed |
+| 2.5 | Per-app notification block + silent/ongoing optional, default OFF (Islandify/ajitpal) | Blocked app never peeks; silent ON shows, OFF never; FGS/system/own still excluded always | v0.52 built: per-app block switches from seen apps + silent toggle default OFF, screenshot verified |
+| 2.6 | Lockscreen: hide message text, Now Bar untouched (ajitpal + F1) | Lock with message+media → no message text, Now Bar only | v0.52 prototype: expanded message text hidden when locked; ROM Now Bar pending |
 | — | AI suggested replies, notification inbox/OTP retention (ajitpal) | — | **Rejected** (privacy/scope) |
 
 ### Batch 3 — Activities
@@ -178,3 +178,27 @@ Batch 1 (v0.51) → Batch 2 → Batch 3 → Batch 4 → Batch 5 → Batch 6.
 Within each batch: one item, side-by-side/video evidence, mukto verdict,
 then next. Perf spot-check (CPU/PSS) at every batch gate; full Batch 5
 numbers before ROM bake. Old APKs deleted after each verified install.
+
+### Batch 7 — UI options / Customize (added 2026-12-19, mukto correction)
+Full source-lined audit: `island-ui-options-audit-2026-12-19.md`. Prior audit
+rejected themes/customisation without mukto's decision — withdrawn.
+| # | Feature (source) | Acceptance test | Status |
+|---|---|---|---|
+| 7.1 | Appearance: theme, accent, pill W/H, corner, opacity, glow+strength, border, text size, anim speed, card width (ajitpal L195, Islandify L287-290, Arnav L258) | Change each slider/choice → live pill/card changes, screenshot before/after | **v0.53 in app + wired**, screenshot settings verified, live-effect compare owed |
+| 7.2 | Placement: shape preset, auto-centre, X/Y offset, bubble size/gap (Islandify L284-285/297, Arnav L536-544) | Offset/preset/bubble change geometry, centre exact when auto | v0.53 in app + wired |
+| 7.3 | Card/banner: corner, opacity, message lines, banner W/H, second line, badge (Islandify L299-302) | Card/banner geometry + lines change | v0.53 in app, W/H/corner/opacity/lines wired |
+| 7.4 | Behaviour: peek time, auto-collapse, tap action, swipe action, haptics, landscape/fullscreen hide, quiet hours, keep-paused, open-on-song (Islandify L290-295, ajitpal L238) | Each behaviour live-tested | v0.53 in app; peek/collapse/tap/haptics/landscape/quiet wired, rest stored |
+| 7.5 | Idle pill + time/battery/date/alarm/unread, default OFF (ajitpal L186-187, Islandify L194) | ON shows chosen info, OFF idle hidden (locked default) | v0.53 toggles in app, render planned, mukto verdict before enabling |
+| 7.6 | Per-activity + per-glimpse switches expanded (Islandify L157-192) | Each OFF → never shows | v0.53 switches in app; call/nav/glimpse gates wired, rest Batch 3 |
+| 7.7 | Settings search, backup/restore, reset, test samples, app theme/language (Islandify L260-306) | Search filters, backup→reset→restore round-trip | v0.53 in app; theme/language stored only |
+| 7.8 | Planned: custom colour, per-activity size/text, glow flash, motion presets/expressive toggles, live preview states, tabs, QS tile, priority reorder, Blend/status cleanup (Arnav L252-332/493-505) | One at a time, perf gate | Planned, mukto order |
+| 7.9 | Decision: tools/inbox/AI/weather/scanner/recorder modules (ajitpal L189-228) | mukto yes/no per module | **Decision** — listed, not built, not silently rejected |
+
+### Batch 8 — Exhaustive repo inventory + dead-option fix (2026-12-19 v0.54)
+Full inventory: `island-repos-exhaustive-inventory-2026-12-19.md` (ajitpal MIT
+incl. tools/inbox/modules, Islandify MIT 1.3+1.7, Arnav no-licence ideas).
+Code audit found 25 stored-only prefs + idle unreachable in v0.53; v0.54 wires
+them (see inventory §D), installed SM-X940, evidence island-v0.54-evidence.png,
+PSS 73.9MB settings-retained, live tests owed listed honestly. Decision items:
+ajitpal tools/inbox/AI/modules, Arnav Blend/local-API/screenshot/monitor/
+expressive/Stack-Glance. No silent rejection.

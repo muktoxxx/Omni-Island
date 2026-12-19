@@ -11,6 +11,17 @@ import android.app.usage.UsageEvents;
 import android.app.usage.UsageStatsManager;
 import android.os.*;
 import android.provider.Settings;
+import android.media.AudioManager;
+import android.media.AudioDeviceInfo;
+import android.bluetooth.BluetoothDevice;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.wifi.WifiManager;
+import android.nfc.NfcAdapter;
+import android.hardware.camera2.CameraManager;
+import android.media.AudioRecordingConfiguration;
+import android.app.NotificationManager;
 import android.view.*;
 
 /** IslandProto v0.3 — clean-room native island, One UI 9.5-style UX.
@@ -18,7 +29,7 @@ import android.view.*;
  *  waveform, vector controls, second bubble, peek alerts, spring morph,
  *  adaptive album-art colour. No copied code or assets. */
 public class IslandService extends Service {
-    static IslandService inst;
+    static IslandService inst;static Act replyAct;
     static final int K_IDLE=0,K_MEDIA=1,K_NOTIF=2,K_POWER=3,K_TIMER=4,K_NAV=5;
     static class Act{
         String id;int kind;String title,sub,pkg,value;
@@ -28,10 +39,11 @@ public class IslandService extends Service {
         boolean chronoDown=false,chronoRunning=false;long chronoEnd=0,chronoStart=0,chronoFrozen=0,chronoTotal=0;
         String[] actLabels;PendingIntent[] actIntents;
         String[] replyChoices;PendingIntent replyIntent;String replyKey;
+        String fullText;boolean glimpse=false;String glyph=null;long expiresAt=0;
         Act(String id,int kind,String title,String sub){this.id=id;this.kind=kind;this.title=title;this.sub=sub;}
     }
     final java.util.ArrayList<Act> queue=new java.util.ArrayList<>();
-    int cur=0;boolean expanded=false,peeking=false;boolean dragging=false;int dragX=0,dragY=0;
+    int cur=0;boolean expanded=false,peeking=false;String peekId=null;boolean dragging=false;int dragX=0,dragY=0;
     final Handler h=new Handler(Looper.getMainLooper());
     WindowManager wm;IslandView view;WindowManager.LayoutParams lp;View scrim;boolean scrimShown=false;
     ZoneView zones;boolean zonesShown=false;int dragZone=0; //0 none/cancel 1 left 2 right 3 popup
@@ -57,10 +69,16 @@ public class IslandService extends Service {
     boolean colorAnim=false;int emotion=0;long emotionUntil=0;
     float wCur,wVel,hCur,hVel,rCur,rVel,wTarget,hTarget,rTarget;
     boolean spring=false;long lastNs=0,springStartMs=0;long waveStart=System.currentTimeMillis();
-    long userHoldUntil=0;String lastRenderSig="";String lastMediaSig="";boolean pollScheduled=false;
+    long userHoldUntil=0;boolean collapseArmed=false;String lastRenderSig="";String lastMediaSig="";boolean pollScheduled=false;
     String foregroundPkg="";boolean fgPollScheduled=false;long lastFgQuery=0;
+    static int unreadCount=0;boolean lastVpn=false;final java.util.HashMap<String,Long> dismissedUntil=new java.util.HashMap<>();boolean torchOn=false,micOn=false,camOn=false;long glowFlashUntil=0;String lastTrackKey="";
 
+    void haptic(View v,int c){if(pref("haptics",true))try{v.performHapticFeedback(c);}catch(Exception ignored){}}
     boolean pref(String k,boolean d){return prefs==null?d:prefs.getBoolean(k,d);}
+    int prefI(String k,int d){return prefs==null?d:prefs.getInt(k,d);}
+    float scalePref(String k,int d){return prefI(k,d)/100f;}
+    int themeAccent(){int[] c={0,0xFF6EA8FF,0xFF34D399,0xFFFBBF24,0xFFF472B6,0xFFFFFFFF};int i=prefI("accent_choice",0);return i>0&&i<c.length?c[i]:accentCur;}
+    boolean quietNow(){if(!pref("quiet_hours",false))return false;int h=java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY);int a=prefI("quiet_start",23),b=prefI("quiet_end",7);return a<=b?(h>=a&&h<b):(h>=a||h<b);}
     // Measured charging data (UI.md §4): watts = current x voltage, ETA from
     // the system estimate. Never invented; unknown stays unknown.
     // System battery-protection target: Samsung protect_battery mode 1 =
@@ -108,15 +126,48 @@ public class IslandService extends Service {
             battery=sc>0?lvl*100/sc:-1;int st=i.getIntExtra(BatteryManager.EXTRA_STATUS,0);
             charging=st==BatteryManager.BATTERY_STATUS_CHARGING||st==BatteryManager.BATTERY_STATUS_FULL;
             updateBatteryExtras(i);
-            if(prev>=0&&battery>=0&&battery<=15&&prev>15&&!charging)peekPower("Battery low",battery+"% remaining");
+            if(prev>=0&&battery>=0&&!charging&&pref("act_lowbatt",true)&&((battery<=20&&prev>20)||(battery<=10&&prev>10)))peekPower("Battery low",battery+"% remaining");
             else if(charging){Act pw=find("power");
                 if(pw==null)peekPower("Charging","Plugged in");
                 else{String v=battery>=0?battery+"%":"";if(!v.equals(pw.value)){pw.title="Charging";pw.sub="Plugged in";pw.value=v;render(false);}}}
             else render(false);
         }else if(Intent.ACTION_POWER_CONNECTED.equals(a)){charging=true;peekPower("Charging","Plugged in");}
         else if(Intent.ACTION_POWER_DISCONNECTED.equals(a)){charging=false;peekPower("Unplugged","On battery");}
+        else if(Intent.ACTION_AIRPLANE_MODE_CHANGED.equals(a)){
+            boolean on=i.getBooleanExtra("state",false);
+            glimpse("airplane",on?"Airplane mode on":"Airplane mode off",on?"Radios off":"Radios on",0xFF6EA8FF,"glimpse_system");}
+        else if("android.bluetooth.device.action.ACL_CONNECTED".equals(a)||"android.bluetooth.device.action.ACL_DISCONNECTED".equals(a)){
+            boolean conn=a.endsWith("CONNECTED")&&!a.contains("DISCONNECTED");
+            String name="Bluetooth device";int bl=-1;
+            try{BluetoothDevice d=i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+                if(d!=null&&d.getName()!=null)name=d.getName();
+                bl=i.getIntExtra("android.bluetooth.device.extra.BATTERY_LEVEL",-1);}catch(Exception ignored){}
+            glimpse("bt",name,conn?("Connected"+(bl>=0?" · "+bl+"% battery":"")):"Disconnected",0xFF6EA8FF,"glimpse_bt");}
+        else if(Intent.ACTION_HEADSET_PLUG.equals(a)){
+            boolean on=i.getIntExtra("state",0)==1;
+            glimpse("headset",on?"Headphones connected":"Headphones disconnected","Wired audio",0xFF6EA8FF,"glimpse_bt");}
+        else if("android.net.wifi.WIFI_AP_STATE_CHANGED".equals(a)){
+            int st=i.getIntExtra("wifi_state",0);
+            if(st==13)glimpse("hotspot","Hotspot on","Sharing connection",0xFF34D399,"glimpse_system");
+            else if(st==11)glimpse("hotspot","Hotspot off","",0xFF9AA1AD,"glimpse_system");}
+        else if("android.nfc.action.ADAPTER_STATE_CHANGED".equals(a)){
+            int st=i.getIntExtra("android.nfc.extra.ADAPTER_STATE",0);
+            if(st==3)glimpse("nfc","NFC on","",0xFF6EA8FF,"glimpse_system");
+            else if(st==1)glimpse("nfc","NFC off","",0xFF9AA1AD,"glimpse_system");}
+        else if(AudioManager.RINGER_MODE_CHANGED_ACTION.equals(a)){
+            int rm=i.getIntExtra(AudioManager.EXTRA_RINGER_MODE,AudioManager.RINGER_MODE_NORMAL);
+            glimpse("dnd",rm==AudioManager.RINGER_MODE_SILENT?"Silent mode":rm==AudioManager.RINGER_MODE_VIBRATE?"Vibrate mode":"Ring mode","",0xFFFBBF24,"glimpse_system");}
+        else if("android.net.wifi.WIFI_STATE_CHANGED".equals(a)){
+            int st=i.getIntExtra("wifi_state",0);
+            if(st==3)glimpse("wifi","Wi-Fi on","",0xFF6EA8FF,"glimpse_system");
+            else if(st==1)glimpse("wifi","Wi-Fi off","",0xFF9AA1AD,"glimpse_system");}
+        else if("android.media.VOLUME_CHANGED_ACTION".equals(a)){
+            int vol=i.getIntExtra("android.media.EXTRA_VOLUME_STREAM_VALUE",-1);
+            int stream=i.getIntExtra("android.media.EXTRA_VOLUME_STREAM_TYPE",AudioManager.STREAM_MUSIC);
+            try{AudioManager am=getSystemService(AudioManager.class);int max=am.getStreamMaxVolume(stream);
+                if(vol>=0&&max>0)glimpse("volume","Volume",Math.round(100f*vol/max)+"%",0xFF6EA8FF,"glimpse_system");}catch(Exception ignored){}}
         else if(Intent.ACTION_SCREEN_OFF.equals(a)){locked=true;render(false);}
-        else if(Intent.ACTION_USER_PRESENT.equals(a)){locked=false;render(false);}
+        else if(Intent.ACTION_USER_PRESENT.equals(a)){locked=false;glimpse("unlock","Unlocked","",0xFF34D399,"glimpse_system");render(false);}
     }};
 
     public IBinder onBind(Intent i){return null;}
@@ -155,7 +206,25 @@ public class IslandService extends Service {
         IntentFilter f=new IntentFilter();
         f.addAction(Intent.ACTION_BATTERY_CHANGED);f.addAction(Intent.ACTION_POWER_CONNECTED);
         f.addAction(Intent.ACTION_POWER_DISCONNECTED);f.addAction(Intent.ACTION_SCREEN_OFF);f.addAction(Intent.ACTION_USER_PRESENT);
+        f.addAction(Intent.ACTION_AIRPLANE_MODE_CHANGED);f.addAction(Intent.ACTION_HEADSET_PLUG);
+        f.addAction("android.bluetooth.device.action.ACL_CONNECTED");
+        f.addAction("android.bluetooth.device.action.ACL_DISCONNECTED");
+        f.addAction("android.net.wifi.WIFI_AP_STATE_CHANGED");
+        f.addAction("android.nfc.action.ADAPTER_STATE_CHANGED");
+        f.addAction(AudioManager.RINGER_MODE_CHANGED_ACTION);
+        f.addAction("android.net.wifi.WIFI_STATE_CHANGED");
+        f.addAction("android.media.VOLUME_CHANGED_ACTION");
         registerReceiver(br,f);
+        try{ConnectivityManager cm=getSystemService(ConnectivityManager.class);
+            final boolean[] firstNet={true};
+            cm.registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback(){
+                public void onAvailable(Network n){if(firstNet[0]){firstNet[0]=false;return;}
+                    h.post(()->glimpse("net","Back online","Connection restored",0xFF34D399,"glimpse_system"));}
+                public void onLost(Network n){h.post(()->glimpse("net","Offline","No connection",0xFFF87171,"glimpse_system"));}
+                public void onCapabilitiesChanged(Network n,NetworkCapabilities c){
+                    boolean vpn=c.hasTransport(NetworkCapabilities.TRANSPORT_VPN);
+                    if(vpn!=lastVpn){lastVpn=vpn;h.post(()->glimpse("vpn",vpn?"VPN on":"VPN off","",0xFF6EA8FF,"glimpse_system"));}}
+            });}catch(Exception ignored){}
         wCur=wTarget=dp(168);hCur=hTarget=dp(36);rCur=rTarget=dp(18);applyGeometry();
         Intent sticky=registerReceiver(null,new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
         if(sticky!=null){int lvl=sticky.getIntExtra(BatteryManager.EXTRA_LEVEL,-1),sc=sticky.getIntExtra(BatteryManager.EXTRA_SCALE,100);
@@ -163,6 +232,18 @@ public class IslandService extends Service {
             charging=st==BatteryManager.BATTERY_STATUS_CHARGING||st==BatteryManager.BATTERY_STATUS_FULL;
             updateBatteryExtras(sticky);
             if(charging)peekPower("Charging","Plugged in");}
+        try{CameraManager cmgr=getSystemService(CameraManager.class);
+            cmgr.registerTorchCallback(new CameraManager.TorchCallback(){
+                public void onTorchModeChanged(String id,boolean on){torchOn=on;h.post(()->updateTorch());}},h);
+            cmgr.registerAvailabilityCallback(new CameraManager.AvailabilityCallback(){
+                public void onCameraUnavailable(String id){camOn=true;h.post(()->updateRecording());}
+                public void onCameraAvailable(String id){camOn=false;h.post(()->updateRecording());}},h);
+        }catch(Exception ignored){}
+        try{AudioManager amgr=getSystemService(AudioManager.class);
+            amgr.registerAudioRecordingCallback(new AudioManager.AudioRecordingCallback(){
+                public void onRecordingConfigChanged(java.util.List<AudioRecordingConfiguration> c){
+                    micOn=c!=null&&!c.isEmpty();h.post(()->updateRecording());}},h);
+        }catch(Exception ignored){}
         schedulePoll(500);h.postDelayed(()->{if(NotifListener.inst!=null)NotifListener.inst.replayActive();},800);render(false);
     }
     // v0.30: no per-second tick/full render. Updates are event-driven
@@ -194,12 +275,12 @@ public class IslandService extends Service {
         else{idx=Math.min(cur+1,queue.size());queue.add(idx,a);
             if(queue.size()>7)for(int i=queue.size()-1;i>=0;i--){Act q=queue.get(i);if(q.kind==K_NOTIF&&i!=cur){queue.remove(i);break;}}}
         if(a.kind==K_NAV&&!expanded)cur=queue.indexOf(a);else if(focus&&navAct()==null)cur=queue.indexOf(a);enforcePriority();
-        if(peek&&!expanded){cur=queue.indexOf(a);peeking=true;h.removeCallbacks(peekEnd);h.postDelayed(peekEnd,3600);}
+        if(peek&&!expanded){glowFlashUntil=System.currentTimeMillis()+prefI("glow_flash_ms",900);cur=queue.indexOf(a);peeking=true;peekId=a.id;h.removeCallbacks(peekEnd);h.postDelayed(peekEnd,prefI("peek_secs",4)*1000L);}
         // Updates to an existing activity (download % ticks) must not restart
         // the spring/peeking; diff-guarded render only.
         render(old==null||peek);
     }
-    final Runnable peekEnd=()->{peeking=false;Act a=current();
+    final Runnable peekEnd=()->{peeking=false;Act a=peekId!=null?find(peekId):current();peekId=null;if(a==null){render(true);return;}
         if(a.kind==K_POWER&&charging){Act m=find("media");
             Act nv=navAct();if(nv!=null)cur=queue.indexOf(nv);else if(m!=null&&mediaPlaying)cur=queue.indexOf(m);render(true);}
         else if(a.kind==K_NOTIF&&a.progMax>0&&a.prog>=0&&a.prog<a.progMax){
@@ -208,7 +289,7 @@ public class IslandService extends Service {
             Act nv=navAct();Act m=find("media");
             if(nv!=null)cur=queue.indexOf(nv);else if(m!=null&&mediaPlaying)cur=queue.indexOf(m);
             render(true);}
-        else if(a.kind==K_POWER||(a.kind==K_NOTIF&&!a.ongoing))removeById(a.id);
+        else if(a.glimpse||a.kind==K_POWER||(a.kind==K_NOTIF&&!a.ongoing))removeById(a.id);
         else{enforcePriority();render(true);}};
     final Runnable autoCollapse=()->{expanded=false;render(true);};
     void removeById(String id){Act a=find(id);if(a==null)return;int idx=queue.indexOf(a);queue.remove(idx);if(cur>idx)cur--;render(true);}
@@ -231,10 +312,16 @@ public class IslandService extends Service {
                 else if(mode==Z_RIGHT)b=land?new android.graphics.Rect(sw/2,0,sw,sh):new android.graphics.Rect(0,sh/2,sw,sh);
                 else b=new android.graphics.Rect(sw/4,sh/5,sw*3/4,sh*4/5);
                 o.setLaunchBounds(b);
-                if(mode!=Z_POPUP)i.addFlags(Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT|Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
+                // MULTIPLE_TASK for popup too: without it an existing
+                // fullscreen task is reused and bounds/mode are ignored.
+                i.addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
+                if(mode!=Z_POPUP)i.addFlags(Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT);
                 startActivity(i,o.toBundle());
             }else startActivity(i);
-        }catch(Exception ignored){}
+        }catch(Exception e){
+            // Never silent: multi-window launch failure must be visible.
+            try{android.widget.Toast.makeText(this,"Multi-window failed: "+e.getClass().getSimpleName(),android.widget.Toast.LENGTH_SHORT).show();}catch(Exception ignored){}
+        }
         expanded=false;render(true);
     }
     boolean dragHasApp(){Act a=current();return a.pkg!=null||mediaCtl!=null;}
@@ -242,6 +329,14 @@ public class IslandService extends Service {
         int sw=getResources().getDisplayMetrics().widthPixels,sh=getResources().getDisplayMetrics().heightPixels;
         float fx=rawX/sw,fy=rawY/sh;
         if(fy>0.84f&&fx>0.36f&&fx<0.64f)return Z_CANCEL;
+        if(sw<sh){
+            // Portrait panels are top/bottom split + centre popup;
+            // zoneAt must match what is drawn (was left/right: wrong).
+            if(fy<0.30f)return Z_LEFT;
+            if(fy>0.62f&&fy<0.84f)return Z_RIGHT;
+            if(fy>=0.36f&&fy<=0.56f&&fx>0.30f&&fx<0.70f)return Z_POPUP;
+            return Z_CANCEL;
+        }
         if(fx<0.34f)return Z_LEFT;
         if(fx>0.66f)return Z_RIGHT;
         if(fy>0.16f&&fy<0.78f)return Z_POPUP;
@@ -263,8 +358,9 @@ public class IslandService extends Service {
     void hideZones(){if(zonesShown){try{wm.removeView(zones);}catch(Exception ignored){}zonesShown=false;}}
     void beginZoneDrag(float dx,float dy){
         dragging=true;dragX=(int)dx;dragY=(int)Math.max(-dp(4),dy);dragZone=Z_CANCEL;
-        showZones();applyGeometry();
-        try{view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);}catch(Exception ignored){}
+        expanded=false;peeking=false; // drag the compact pill, not the card
+        showZones();render(true);applyGeometry();
+        try{haptic(view,HapticFeedbackConstants.LONG_PRESS);}catch(Exception ignored){}
     }
     void endDrag(float rawX,float rawY){
         int zone=zoneAt(rawX,rawY);
@@ -281,25 +377,145 @@ public class IslandService extends Service {
     // compact = tiny pill, thumb/icon + short label only, no side bubble;
     // expanded = full-width card (small screen margins), not a narrow
     // centred slab. Tablet cap keeps the card readable in landscape.
+    boolean portrait(){return getResources().getDisplayMetrics().widthPixels<getResources().getDisplayMetrics().heightPixels;}
+    // Expanded card must NOT scale with the tablet's long edge: 620dp
+    // is ~half of landscape but most of portrait, so the stopwatch
+    // became a huge slab in portrait (mukto photo 2026-12-19).
+    // Portrait caps are phone-card sized; landscape keeps tablet cap.
+    float expandedCapW(Act a){
+        int screenW=getResources().getDisplayMetrics().widthPixels;
+        int cap=portrait()?(a.kind==K_MEDIA?460:a.kind==K_POWER?420:440)
+                          :(a.kind==K_POWER?560:620);
+        return Math.min(screenW-dp(portrait()?32:24),dp(cap)*scalePref("card_width",100));
+    }
+    float expandedCapH(Act a){
+        boolean por=portrait();
+        return dp(a.kind==K_MEDIA?(por?184:196):a.kind==K_POWER?(por?128:140)
+            :a.kind==K_TIMER?(por?132:148):a.kind==K_NAV?(por?140:156)
+            :(a.replyIntent!=null?(por?168:188):a.progMax>0?(por?132:144)
+            :a.fullText!=null&&a.fullText.length()>60?(por?152:168):(por?124:132)));
+    }
     float widthFor(Act a,boolean exp,boolean peek){
         int screenW=getResources().getDisplayMetrics().widthPixels;boolean wide=pref("wide",false);
-        if(exp)return Math.min(screenW-dp(24),dp(a.kind==K_POWER?560:620));
-        if(peek)return Math.min(screenW-dp(40),dp(344));
-        int base=a.kind==K_MEDIA?176:a.kind==K_TIMER?152:a.kind==K_NAV?184:a.kind==K_POWER?132:a.kind==K_IDLE?140:(a.progMax>0?176:152);
-        return dp(wide?base+24:base);
+        if(exp)return expandedCapW(a);
+        if(peek){
+            Paint mp=new Paint();mp.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
+            mp.setTextSize(dp(15f*scalePref("text_size",100)));
+            float tw=mp.measureText(a.title==null?"":a.title);
+            mp.setTextSize(dp(13f*scalePref("text_size",100)));
+            float sw2=pref("banner_second",true)?mp.measureText(a.sub==null?"":a.sub):0;
+            float vw=(a.value!=null&&!a.value.isEmpty())?dp(64):0;
+            float fit=dp(13+40+10)+Math.max(tw,sw2)+vw+dp(16);
+            return Math.max(dp(216),Math.min(Math.min(screenW-dp(40),dp(344)),fit))*scalePref("banner_width",100);
+        }
+        if(a.kind==K_TIMER||a.kind==K_POWER){
+            Paint mp=new Paint();mp.setTextSize(dp(13.5f*scalePref("text_size",100)));
+            mp.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
+            String v=a.kind==K_TIMER?fmtChrono(chronoValueMs(a)):(a.value==null?"":a.value);
+            float fit=dp(5+26+10)+mp.measureText(v)+dp(13);
+            return Math.max(dp(a.kind==K_TIMER?104:92),Math.min(dp(168),fit))*scalePref("pill_width",100);
+        }
+        if(a.kind==K_NOTIF||a.kind==K_NAV){
+            // Shrink-wrap: icon + measured title (+ value if present).
+            // Fixed 152dp left "Wi-Fi on" with an empty right half.
+            Paint mp=new Paint();mp.setTextSize(dp(13.5f*scalePref("text_size",100)));
+            mp.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
+            float tw=mp.measureText(a.title==null?"":a.title);
+            float vw=(a.value!=null&&!a.value.isEmpty())?mp.measureText(a.value)+dp(16):0;
+            float fit=dp(5+26+10)+tw+vw+dp(13);
+            return Math.max(dp(a.kind==K_NAV?140:104),Math.min(dp(232),fit))*scalePref("pill_width",100);
+        }
+        int base=a.kind==K_IDLE?220:a.kind==K_MEDIA?176:a.kind==K_TIMER?152:a.kind==K_POWER?132:152;
+        int[] preset={-24,0,28,52,0};int pr=prefI("shape_preset",1);
+        return dp((wide?base+24:base)+(pr>=0&&pr<preset.length?preset[pr]:0))*scalePref("pill_width",100);
     }
     float heightFor(Act a,boolean exp,boolean peek){
-        if(exp)return dp(a.kind==K_MEDIA?196:a.kind==K_POWER?140:a.kind==K_TIMER?164:a.kind==K_NAV?156:(a.replyIntent!=null?172:a.progMax>0?144:132));
-        if(peek)return dp(66);return dp(36);
+        if(exp)return expandedCapH(a);
+        if(peek)return dp(66)*scalePref("banner_height",100);
+        int[] presetH={-4,0,4,0,10};int pr=prefI("shape_preset",1);
+        return dp(36+(pr>=0&&pr<presetH.length?presetH[pr]:0))*scalePref("pill_height",100);
     }
-    void dismissCurrent(){Act a=current();if(a.kind==K_NOTIF||a.kind==K_POWER){queue.remove(cur);cur=Math.max(0,Math.min(cur,queue.size()-1));}expanded=false;render(true);}
-    String plugLabel(){return battPlugged==BatteryManager.BATTERY_PLUGGED_AC?"AC charger":battPlugged==BatteryManager.BATTERY_PLUGGED_USB?"USB":battPlugged==BatteryManager.BATTERY_PLUGGED_WIRELESS?"Wireless":battPlugged==BatteryManager.BATTERY_PLUGGED_DOCK?"Dock":"Plugged in";}
+    void dismissCurrent(){Act a=current();if(a.kind==K_NOTIF){dismissedUntil.put(a.id.replace("notif:",""),System.currentTimeMillis()+600000);
+            if(pref("swipe_clear_notif",false)&&NotifListener.inst!=null)try{NotifListener.inst.cancelNotification(a.id.replace("notif:",""));}catch(Exception ignored){}}
+        if(a.kind==K_NOTIF||a.kind==K_POWER){queue.remove(cur);cur=Math.max(0,Math.min(cur,queue.size()-1));}expanded=false;render(true);}
+    String plugLabel(){double w=battWatts();if(charging&&!Double.isNaN(w)&&Math.abs(w)>=15&&battPlugged!=BatteryManager.BATTERY_PLUGGED_WIRELESS)return "Fast charging";return battPlugged==BatteryManager.BATTERY_PLUGGED_AC?"AC charger":battPlugged==BatteryManager.BATTERY_PLUGGED_USB?"USB":battPlugged==BatteryManager.BATTERY_PLUGGED_WIRELESS?"Wireless":battPlugged==BatteryManager.BATTERY_PLUGGED_DOCK?"Dock":"Plugged in";}
+    boolean reducedMotion(){try{return pref("reduced_motion",false)||Settings.Global.getFloat(getContentResolver(),Settings.Global.ANIMATOR_DURATION_SCALE,1f)==0f;}catch(Exception e){return pref("reduced_motion",false);}}
+    String routeLabel(){
+        try{AudioManager am=getSystemService(AudioManager.class);
+            for(AudioDeviceInfo d:am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)){
+                int t=d.getType();
+                if(t==AudioDeviceInfo.TYPE_BLUETOOTH_A2DP||t==AudioDeviceInfo.TYPE_BLE_HEADSET||t==AudioDeviceInfo.TYPE_BLE_SPEAKER||t==AudioDeviceInfo.TYPE_BLUETOOTH_SCO){
+                    CharSequence n=d.getProductName();
+                    if(n!=null&&n.length()>0&&!"Bluetooth".equals(n.toString()))return n.toString();
+                    return "Bluetooth audio";
+                }
+                if(t==AudioDeviceInfo.TYPE_WIRED_HEADPHONES||t==AudioDeviceInfo.TYPE_WIRED_HEADSET||t==AudioDeviceInfo.TYPE_USB_HEADSET)return "Wired headphones";
+            }
+        }catch(Exception ignored){}
+        return null;
+    }
+    void updateTorch(){
+        if(!pref("act_flashlight",true)){removeById("torch");return;}
+        if(torchOn){Act a=new Act("torch",K_NOTIF,"Flashlight","Tap to open brightness");a.ongoing=true;a.accent=0xFFFBBF24;upsert(a,true,false);}
+        else removeById("torch");}
+    void updateRecording(){
+        if(!pref("act_recording",true)){removeById("recording");return;}
+        if(micOn||camOn){Act a=new Act("recording",K_NOTIF,micOn&&camOn?"Camera & mic in use":micOn?"Microphone in use":"Camera in use","Privacy indicator");a.ongoing=true;a.accent=0xFFF87171;upsert(a,false,false);}
+        else removeById("recording");}
+    String nextCalendarText(){
+        if(checkSelfPermission(android.Manifest.permission.READ_CALENDAR)!=PackageManager.PERMISSION_GRANTED)return null;
+        try{long now=System.currentTimeMillis();
+            android.database.Cursor cur=getContentResolver().query(android.provider.CalendarContract.Instances.CONTENT_URI,
+                new String[]{android.provider.CalendarContract.Instances.TITLE,android.provider.CalendarContract.Instances.BEGIN},
+                android.provider.CalendarContract.Instances.BEGIN+">=? AND "+android.provider.CalendarContract.Instances.BEGIN+"<?",
+                new String[]{String.valueOf(now),String.valueOf(now+86400000L)},
+                android.provider.CalendarContract.Instances.BEGIN+" ASC");
+            // Instances URI needs begin/end path segments; fallback query Events
+            if(cur!=null)cur.close();
+            android.net.Uri.Builder b=android.provider.CalendarContract.Instances.CONTENT_URI.buildUpon();
+            android.content.ContentUris.appendId(b,now);android.content.ContentUris.appendId(b,now+86400000L);
+            cur=getContentResolver().query(b.build(),new String[]{android.provider.CalendarContract.Instances.TITLE,android.provider.CalendarContract.Instances.BEGIN},
+                null,null,android.provider.CalendarContract.Instances.BEGIN+" ASC");
+            if(cur!=null){String out=null;if(cur.moveToFirst()){String t=cur.getString(0);long bg=cur.getLong(1);
+                long mins=Math.max(0,(bg-now)/60000);out=(t==null?"Event":t)+" in "+(mins>=60?(mins/60)+"h "+(mins%60)+"m":mins+"m");}
+                cur.close();return out;}
+        }catch(Exception ignored){}
+        return null;}
+    void glimpse(String id,String title,String sub,int accent,String prefKey){
+        if(!pref(prefKey,true)||quietNow())return;
+        String indiv="glimpse_"+id; if(prefs!=null&&prefs.contains(indiv)&&!pref(indiv,true))return;
+        // ONE glimpse at a time: a new glimpse replaces any older one.
+        // v0.55 queued Wi-Fi + Silent forever (single peekEnd runnable was
+        // overwritten by the next peek, so the first glimpse never expired
+        // and the island showed with nothing playing).
+        for(int i=queue.size()-1;i>=0;i--)if(queue.get(i).glimpse){queue.remove(i);if(cur>i)cur--;}
+        Act a=new Act("glimpse:"+id,K_NOTIF,title,sub);a.glimpse=true;a.ongoing=false;a.accent=accent;
+        a.glyph=id.equals("dnd")?(title.startsWith("Silent")?"silent":title.startsWith("Vibrate")?"vibrate":"ring"):id;
+        a.expiresAt=System.currentTimeMillis()+Math.max(2500,prefI("peek_secs",4)*1000L);
+        upsert(a,true,false);scheduleExpiry(a);
+    }
+    // Per-activity expiry (glimpses, unplugged/low-battery power): each
+    // transient activity carries its own deadline and removes itself,
+    // even if another peek overwrote peekEnd or the user cycled away.
+    // While expanded it waits, then expires shortly after collapse.
+    void scheduleExpiry(final Act a){
+        if(a.expiresAt<=0)return;
+        long delay=Math.max(50,a.expiresAt-System.currentTimeMillis());
+        h.postDelayed(()->{
+            Act cur2=find(a.id);
+            if(cur2==null||cur2.expiresAt!=a.expiresAt)return;
+            if(expanded&&current()==cur2){cur2.expiresAt=System.currentTimeMillis()+1500;scheduleExpiry(cur2);return;}
+            if(peeking&&a.id.equals(peekId)){peeking=false;peekId=null;}
+            removeById(a.id);
+        },delay);
+    }
     void peekPower(String title,String sub){
-        if(!pref("charging",true))return;
+        if(!pref("charging",true)||quietNow())return;
         if(charging)sub=plugLabel();
         Act a=new Act("power",K_POWER,title,sub);a.value=battery>=0?battery+"%":"";a.accent=charging?0xFF34D399:(battery>=0&&battery<=15?0xFFF87171:0xFFFBBF24);
-        a.prog=battery>=0?battery:-1;a.progMax=100;
-        upsert(a,true,false);
+        a.prog=battery>=0?battery:-1;a.progMax=100;a.glyph="power";
+        if(!charging)a.expiresAt=System.currentTimeMillis()+Math.max(2500,prefI("peek_secs",4)*1000L);
+        upsert(a,true,false);scheduleExpiry(a);
     }
     Bitmap appIcon(String pkg){try{Drawable d=getPackageManager().getApplicationIcon(pkg);return drawableBitmap(d,64);}catch(Exception e){return null;}}
     static Bitmap drawableBitmap(Drawable d,int size){
@@ -339,12 +555,28 @@ public class IslandService extends Service {
     void ensureChronoTick(){h.removeCallbacks(chronoTick);h.postDelayed(chronoTick,1000);}
     void showNotif(String key,String pkg,String title,String text,boolean ongoing,PendingIntent open,Bitmap icon,String category,int prog,int progMax,String subText,
             String channel,String chronoTag,long when,long postTime,boolean showChrono,boolean countDown,String secondary,
-            String[] actLabels,PendingIntent[] actIntents,String[] replyChoices,PendingIntent replyIntent,String replyKey){
-        if(!pref("notifications",true))return;
+            String[] actLabels,PendingIntent[] actIntents,String[] replyChoices,PendingIntent replyIntent,String replyKey,String fullText,boolean silent){
+        try{java.util.Set<String> seen0=new java.util.HashSet<>(prefs.getStringSet("seen_apps",new java.util.HashSet<>()));
+            if(seen0.add(pkg))prefs.edit().putStringSet("seen_apps",seen0).apply();}catch(Exception ignored){}
+        if(!pref("notifications",true)||quietNow())return;
+        Long du=dismissedUntil.get(key);if(du!=null&&System.currentTimeMillis()<du)return;
+        if("call".equals(category)&&!pref("act_call",true))return;
+        if("navigation".equals(category)&&!pref("act_nav",true))return;
+        boolean isTimerCat="alarm".equals(category)||"countdown".equals(category)||(channel!=null&&(channel.contains("timer")||channel.contains("stopwatch")))||(chronoTag!=null&&(chronoTag.contains("timer")||chronoTag.contains("stopwatch")))||showChrono;
+        if(isTimerCat&&!pref("act_timer",true))return;
+        if(progMax>0&&prog>=0&&!pref("act_downloads",true)&&!"navigation".equals(category))return;
+        String lowAll=((title==null?"":title)+" "+(text==null?"":text)+" "+pkg).toLowerCase();
+        boolean delivery=lowAll.contains("zomato")||lowAll.contains("swiggy")||lowAll.contains("uber")||lowAll.contains("delivered")||lowAll.contains("out for delivery")||lowAll.contains("order arriving")||lowAll.contains("ride arriving")||lowAll.contains("driver arriving");
+        if(delivery&&!pref("act_delivery",true))return;
+        if("event".equals(category)&&!pref("act_calendar",false))return;
+        if(pref("block_"+pkg,false))return;
+        if(silent&&!pref("silent_notifs",false)&&!"navigation".equals(category)&&!isTimerCat)return;
+        try{java.util.Set<String> seen=new java.util.HashSet<>(prefs.getStringSet("seen_apps",new java.util.HashSet<>()));
+            if(seen.add(pkg))prefs.edit().putStringSet("seen_apps",seen).apply();}catch(Exception ignored){}
         if(pkg==null||pkg.equals(getPackageName())||pkg.equals("android")||pkg.equals("com.android.systemui"))return;
         if(title!=null&&title.contains("displaying over other apps"))return;
-        boolean nav="navigation".equals(category)||(ongoing&&("com.google.android.apps.maps".equals(pkg)
-            ||"com.sygic.aura".equals(pkg)||"app.organicmaps".equals(pkg)||"net.osmand.plus".equals(pkg)));
+        boolean nav=pref("act_nav",true)&&("navigation".equals(category)||(ongoing&&("com.google.android.apps.maps".equals(pkg)
+            ||"com.sygic.aura".equals(pkg)||"app.organicmaps".equals(pkg)||"net.osmand.plus".equals(pkg))));
         String sub=text;if((sub==null||sub.isEmpty())&&subText!=null&&!subText.isEmpty())sub=subText;
         if(sub==null||sub.equals(pkg)){try{sub=getPackageManager().getApplicationLabel(getPackageManager().getApplicationInfo(pkg,0)).toString();}catch(Exception e){sub="";}}
         // Some downloaders (e.g. IDM) use custom RemoteViews with no
@@ -375,7 +607,7 @@ public class IslandService extends Service {
             ||showChrono);
         Act a=new Act("notif:"+key,nav?K_NAV:timer?K_TIMER:K_NOTIF,title,sub);a.pkg=pkg;a.open=open;
         a.ongoing=ongoing||(progress&&prog<progMax);a.prog=prog;a.progMax=progMax;
-        a.actLabels=actLabels;a.actIntents=actIntents;a.replyChoices=replyChoices;a.replyIntent=replyIntent;a.replyKey=replyKey;
+        a.actLabels=actLabels;a.actIntents=actIntents;a.replyChoices=replyChoices;a.replyIntent=replyIntent;a.replyKey=replyKey;a.fullText=fullText;
         if(progress&&!timer)a.value=Math.round(100f*prog/progMax)+"%";
         if("call".equals(category))a.accent=0xFF34D399;
         if(nav)a.accent=0xFF3B82F6;
@@ -433,7 +665,8 @@ public class IslandService extends Service {
         // Peek ONLY on first appearance. Previously every download update
         // re-peeked and reset the 3.6s timer, so the big pill never shrank.
         // Timer/stopwatch peek once and take focus unless nav is pinned.
-        upsert(a,existing==null&&(!a.ongoing||progress||timer||(nav&&find("media")==null)),existing==null&&(nav||timer)); // focus only on first appearance: 1s Clock reposts must not steal cycle focus
+        boolean busy=(navAct()!=null||(find("media")!=null&&mediaPlaying))&&!nav&&!timer;
+        upsert(a,existing==null&&!busy&&(!a.ongoing||progress||timer||(nav&&find("media")==null)),existing==null&&(nav||timer)); // focus only on first appearance: 1s Clock reposts must not steal cycle focus
     }
     void removeNotif(String key){removeById("notif:"+key);}
 
@@ -486,6 +719,7 @@ public class IslandService extends Service {
                         chosen.registerCallback(mediaCb);}
                     mediaCtl=chosen;PlaybackState ps=chosen.getPlaybackState();
                     mediaPlaying=ps!=null&&ps.getState()==PlaybackState.STATE_PLAYING;
+                    if(!mediaPlaying&&!pref("keep_paused",true)&&find("media")!=null){removeById("media");schedulePoll(5000);return;}
                     if(mediaIsForeground()){
                         // Own app foreground: no pill/bubble for this media.
                         // Other activities (Maps/download) stay visible.
@@ -516,6 +750,8 @@ public class IslandService extends Service {
                     else{lastMediaSig=sig;
                     if(old==null)upsert(a,false,mediaPlaying&&!peeking&&!expanded&&navAct()==null&&timerAct()==null);
                     else{queue.set(queue.indexOf(old),a);enforcePriority();render(false);}}
+                    if(changed&&pref("open_on_song",false)&&mediaPlaying&&!lastTrackKey.isEmpty()){expanded=true;h.postDelayed(()->render(true),350);}
+                    lastTrackKey=key;
                     if(changed)setAdaptiveColors(pref("adaptive",true)?darken(mediaAccent):0xFF050607,mediaAccent);
                 }else if(find("media")!=null){lastMediaSig="";mediaCtl=null;mediaPlaying=false;mediaKey="";mediaArt=null;mediaBlur=null;removeById("media");setAdaptiveColors(0xFF050607,0xFF6EA8FF);}
             }
@@ -569,7 +805,7 @@ public class IslandService extends Service {
     // ---------- geometry / spring ----------
     void updateScrim(){
         if(scrim==null)return;
-        if(expanded&&!scrimShown){
+        if(expanded&&!scrimShown&&pref("tap_outside",true)){
             WindowManager.LayoutParams sp=new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -586,33 +822,61 @@ public class IslandService extends Service {
     }
     void render(boolean animate){
         if(view==null)return;
+        // Source toggles remove live activities, not only gate new ones
+        for(int i=queue.size()-1;i>=0;i--){Act q=queue.get(i);boolean kill=false;
+            if(q.expiresAt>0&&q.expiresAt<System.currentTimeMillis()&&!expanded)kill=true;
+            if(q.kind==K_MEDIA&&!pref("media",true))kill=true;
+            if(q.kind==K_POWER&&!pref("charging",true))kill=true;
+            if(q.kind==K_TIMER&&!pref("act_timer",true))kill=true;
+            if(q.kind==K_NAV&&!pref("act_nav",true))kill=true;
+            if(q.kind==K_NOTIF&&!pref("notifications",true)&&!q.glimpse)kill=true;
+            if(q.pkg!=null&&pref("block_"+q.pkg,false))kill=true;
+            if(kill){queue.remove(i);if(cur>i)cur--;}}
+        if(prefI("accent_choice",0)>0)accentCur=themeAccent();
         if(!animate&&hasActivity()){
             Act ca=current();Act nx=queue.size()>1?queue.get((cur+1)%queue.size()):null;
             String sig=ca.id+"|"+ca.title+"|"+ca.sub+"|"+ca.value+"|"+ca.prog+"/"+ca.progMax+"|"+expanded+"|"+peeking+"|"+charging+"|"+battery+"/"+chargeTarget+"|"+mediaPlaying+"|"+queue.size()+"|"+(nx==null?"":nx.id)+"|"+locked+"|"+pref("wide",false)+"|"+(expanded&&ca.kind==K_MEDIA?ca.pos/1000:-1)+"|"+(expanded&&ca.kind==K_POWER?(int)(battWatts()*10):0);
             if(sig.equals(lastRenderSig))return;
             lastRenderSig=sig;
         }else lastRenderSig="";
-        if(!hasActivity()){expanded=false;peeking=false;view.setVisibility(View.GONE);
+        boolean fsHide=false;
+        if(pref("hide_fullscreen",true)){try{String fg=queryForegroundPkg();
+            if(fg!=null&&!fg.equals(getPackageName())){int cat=getPackageManager().getApplicationInfo(fg,0).category;
+                fsHide=cat==android.content.pm.ApplicationInfo.CATEGORY_GAME||cat==android.content.pm.ApplicationInfo.CATEGORY_VIDEO;}}catch(Exception ignored){}}
+        int showWhen=prefI("show_when",0);
+        boolean whenHide=(showWhen==0&&locked);
+        boolean homeHide=false,ownHide=false;
+        if(pref("home_only",false)||pref("hide_own_app",false)){String fg2=queryForegroundPkg();
+            if(pref("home_only",false)&&fg2!=null&&!fg2.contains("launcher"))homeHide=true;
+            if(pref("hide_own_app",false)&&getPackageName().equals(fg2))ownHide=true;}
+        boolean landHide=whenHide||homeHide||ownHide||fsHide||pref("hide_landscape",false)&&getResources().getDisplayMetrics().widthPixels>getResources().getDisplayMetrics().heightPixels;
+        if(landHide){expanded=false;view.setVisibility(View.GONE);
+            if(lp!=null&&(lp.width!=1||lp.height!=1)){lp.width=1;lp.height=1;lp.x=0;lp.y=0;
+                if(view.isAttachedToWindow())try{wm.updateViewLayout(view,lp);}catch(Exception ignored){}}
+            updateScrim();return;}
+        if(!hasActivity()&&!pref("idle_pill",false)){expanded=false;peeking=false;view.setVisibility(View.GONE);
             // Shrink the overlay window itself: a GONE view inside a large
             // retained window would still intercept touches invisibly.
             if(lp!=null&&(lp.width!=1||lp.height!=1)){lp.width=1;lp.height=1;lp.x=0;lp.y=0;
                 if(view.isAttachedToWindow())try{wm.updateViewLayout(view,lp);}catch(Exception ignored){}}
             updateScrim();return;}
         view.setVisibility(View.VISIBLE);
+        try{Act ca=current();view.setContentDescription(ca.title+" "+(ca.sub==null?"":ca.sub)+" "+(ca.value==null?"":ca.value));}catch(Exception ignored){}
         Act a=current();
         wTarget=widthFor(a,expanded,peeking);hTarget=heightFor(a,expanded,peeking);
-        rTarget=expanded?dp(28):peeking?dp(33):dp(19);
+        rTarget=(expanded?dp(prefI("card_corner",28)):peeking?dp(33):dp(prefI("corner",19)));
         if(animate)startSpring();else{wCur=wTarget;hCur=hTarget;rCur=rTarget;applyGeometry();}
         updateScrim();
         view.invalidate();
-        if(expanded){h.removeCallbacks(autoCollapse);h.postDelayed(autoCollapse,7000);ensureChronoTick();}
+        if(expanded){if(!collapseArmed){collapseArmed=true;int ac=prefI("autocollapse_secs",7);if(ac>0)h.postDelayed(autoCollapse,ac*1000L);}ensureChronoTick();}
+        else{collapseArmed=false;h.removeCallbacks(autoCollapse);}
     }
     float measureTitle(Act a){Paint p=new Paint();p.setTextSize(dp(14));p.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
         String s=a.kind==K_IDLE?clockText():a.title;return p.measureText(s==null?"":s);}
-    void startSpring(){if(spring)return;spring=true;lastNs=0;springStartMs=System.currentTimeMillis();view.postOnAnimation(springStep);}
+    void startSpring(){if(reducedMotion()){wCur=wTarget;hCur=hTarget;rCur=rTarget;applyGeometry();view.invalidate();return;}if(spring)return;spring=true;lastNs=0;springStartMs=System.currentTimeMillis();view.postOnAnimation(springStep);}
     final Runnable springStep=new Runnable(){public void run(){
         long now=System.nanoTime();float dt=lastNs==0?0.016f:Math.min(0.04f,(now-lastNs)/1e9f);lastNs=now;
-        float k=expanded?390f:520f,damp=2f*(expanded?0.78f:0.86f)*(float)Math.sqrt(k);
+        float k=(expanded?390f:520f)*scalePref("anim_speed",100),damp=2f*(expanded?0.78f:0.86f)*(float)Math.sqrt(k);
         wVel+=((wTarget-wCur)*k-wVel*damp)*dt;wCur+=wVel*dt;
         hVel+=((hTarget-hCur)*k-hVel*damp)*dt;hCur+=hVel*dt;
         rVel+=((rTarget-rCur)*k-rVel*damp)*dt;rCur+=rVel*dt;
@@ -624,16 +888,30 @@ public class IslandService extends Service {
     // mukto 2026-12-19: keep the side app-icon bubble beside the small
     // pill (more convenient on tablet than the video's bracket). Compact
     // side-swipe cycles; bubble tap cycles too. No bubble when expanded.
-    int bubbleSize(){return queue.size()>1&&!expanded&&!peeking?dp(36):0;}
+    // Bubble diameter capped at pill height: taller bubble was the
+    // asymmetry in mukto's photos. Default 36dp == pill height.
+    // Symmetry rule (mukto photo 2026-12-19): bubble diameter EQUALS
+    // pill height exactly and overlaps the pill edge by 4dp so the neck
+    // is a liquid join, not a smaller detached circle hanging lower.
+    // Connecting pills, NOT one fused pill (mukto 2026-12-19: v0.57
+    // bubble = pill height overlapping 4dp read as a single long pill).
+    // Bubble is visibly smaller, separated by a real gap, joined only
+    // by the liquid neck; both share the pill's vertical axis and the
+    // whole unit stays top-centre.
+    int bubbleSize(){if(queue.size()<=1||expanded||peeking||!pref("bubble_show",true))return 0;
+        return Math.max(dp(24),(int)hCur-dp(6));}
+    int bubbleGap(){return dp(prefI("bubble_gap",7));}
+    float bubbleLeft(){return wCur+bubbleGap();}
+    float unitWidth(){int bw=bubbleSize();return wCur+(bw>0?bubbleGap()+bw:0);}
     void applyGeometry(){
-        int bw=bubbleSize();int total=(int)wCur+(bw>0?bw+dp(2):0)+2*touchPadX();
+        int total=(int)Math.ceil(unitWidth())+2*touchPadX();
         // Exact window size (custom View would otherwise measure huge and
         // draw the pill at the left of a centred transparent window).
-        // lp.x shifts right by half the bubble so the PILL itself, not
-        // pill+bubble, is exactly top-centre in portrait and landscape.
-        // Symmetric touch padding keeps that centring unchanged.
+        // Whole connecting unit (pill+neck+bubble) is exactly top-centre:
+        // centring the pill alone left the combined shape visibly
+        // off-centre to the right (mukto photo 2026-12-19).
         if(lp!=null){
-            int nx=(bw>0?(bw+dp(2))/2:0)+dragX, ny=statusBarPx+dragY, nh=(int)hCur+touchPadT()+touchPadB();
+            int nx=dragX+(pref("auto_center",true)?0:dp(prefI("offset_x",0))), ny=statusBarPx+dragY+dp(prefI("offset_y",0)), nh=(int)hCur+touchPadT()+touchPadB();
             boolean changed=lp.width!=total||lp.height!=nh||lp.x!=nx||lp.y!=ny;
             lp.width=total;lp.height=nh;lp.x=nx;lp.y=ny;
             if(changed&&view!=null&&view.isAttachedToWindow()){
@@ -677,11 +955,12 @@ public class IslandService extends Service {
                 panel(c,m,m,sw*0.34f-dp(8),sh-m,dp(28),dragZone==Z_LEFT,"Drop here to open");
                 panel(c,sw*0.66f+dp(8),m,sw-m,sh-m,dp(28),dragZone==Z_RIGHT,"Drop here to open");
             }else{
-                panel(c,m,m,sw-m,sh*0.34f,dp(28),dragZone==Z_LEFT,"Drop here to open");
-                panel(c,m,sh*0.60f,sw-m,sh*0.82f,dp(28),dragZone==Z_RIGHT,"Drop here to open");
+                panel(c,m,m,sw-m,sh*0.30f,dp(28),dragZone==Z_LEFT,"Drop here to open");
+                panel(c,m,sh*0.62f,sw-m,sh*0.82f,dp(28),dragZone==Z_RIGHT,"Drop here to open");
             }
-            // centre popup zone
-            panel(c,sw*0.38f,sh*0.20f,sw*0.62f,sh*0.72f,dp(30),dragZone==Z_POPUP,"Popup");
+            // centre popup zone (portrait: between the split panels)
+            if(land)panel(c,sw*0.38f,sh*0.20f,sw*0.62f,sh*0.72f,dp(30),dragZone==Z_POPUP,"Popup");
+            else panel(c,sw*0.30f,sh*0.36f,sw*0.70f,sh*0.56f,dp(30),dragZone==Z_POPUP,"Popup");
             // bottom cancel
             float cw=dp(122),chh=dp(38),cx=sw/2f,cy=sh*0.90f;
             boolean hot=dragZone==Z_CANCEL;
@@ -708,20 +987,20 @@ public class IslandService extends Service {
         boolean slideVertical=false; // expanded card: top/bottom swipe (photo), compact: side swipe
         int axisLock=0; //0 none 1 horizontal 2 vertical
         boolean slideAnimating=false,thresholdHaptic=false,waveTickScheduled=false;
-        float baseW=0f,baseH=0f;
+        float baseW=0f,baseH=0f,slideSpan=0f;long bubblePopAt=0;
         final Runnable longPress=()->{if(!swiped&&!dragging&&dragHasApp()){longPressed=true;beginZoneDrag(0,0);}};
         IslandView(Context c){super(c);setLayerType(LAYER_TYPE_HARDWARE,null);}
         protected void onMeasure(int wSpec,int hSpec){
-            int bw=bubbleSize();int total=(int)wCur+(bw>0?bw+dp(2):0)+2*touchPadX();
+            int total=(int)Math.ceil(unitWidth())+2*touchPadX();
             setMeasuredDimension(total,(int)hCur+touchPadT()+touchPadB());
         }
         protected void onDraw(Canvas canvas){
-            if(!hasActivity())return;
+            if(!hasActivity()&&!pref("idle_pill",false))return;
             canvas.translate(touchPadX(),touchPadT());
             float target=pressed?0.965f:1f;
             if(Math.abs(pressScale-target)>0.001f){pressScale+=(target-pressScale)*0.35f;postInvalidateDelayed(16);}
             else pressScale=target;
-            if(pressScale!=1f)canvas.scale(pressScale,pressScale,wCur/2f,hCur/2f);
+            if(pressScale!=1f)canvas.scale(pressScale,pressScale,unitWidth()/2f,hCur/2f);
             Act a=current();float W=wCur,H=hCur;
             // Morph normalised to THIS card's expanded height (charging
             // 148dp previously capped at 0.76 = permanent ghost alpha).
@@ -731,16 +1010,19 @@ public class IslandService extends Service {
             // shadow
             paint.setShader(null);paint.setColor(0x40000000);
             rect.set(dp(1),dp(3),W-dp(1),H+dp(1));canvas.drawRoundRect(rect,rCur,rCur,paint);
+            if(bubbleSize()>0)canvas.drawCircle(bubbleLeft()+bubbleSize()/2f,H/2f+dp(2),bubbleSize()/2f,paint);
             paint.setAlpha(255);
             // glass body: adaptive-tinted dark gradient
-            int top=!pref("glass",true)?0xFF000000:(expanded||peeking?0xFF191A1D:0xFF000000);
-            int bottom=!pref("glass",true)?0xFF000000:(expanded||peeking?0xFF141518:0xFF000000);
+            int theme=prefI("theme",0); //0 Black 1 Glass 2 Minimal 3 Samsung 4 RGB
+            int top=!pref("glass",true)||theme==0?0xFF000000:theme==2?0xFF0A0A0C:theme==3?blend(0xFF101828,accentCur,0.18f):theme==4?blend(0xFF160A24,themeAccent(),0.25f):(expanded||peeking?0xFF191A1D:0xFF000000);
+            int bottom=!pref("glass",true)||theme==0?0xFF000000:theme==2?0xFF050506:theme==3?0xFF0B1220:theme==4?0xFF0A0618:(expanded||peeking?0xFF141518:0xFF000000);
+            int bodyAlpha=(int)(255*scalePref(expanded?"card_opacity":"opacity",100));
             // Video: expanded stopwatch/timer is a WHITE card. Blend the
             // black pill into it over the morph (glass off stays black).
             if(a.kind==K_TIMER&&pref("glass",true)&&(expanded||wasExpanded)){
                 top=blend(top,0xFFF7F8FA,morph);bottom=blend(bottom,0xFFE9EBEF,morph);
             }
-            paint.setShader(new LinearGradient(0,0,0,H,new int[]{alpha(top,255),alpha(bottom,255)},null,Shader.TileMode.CLAMP));
+            paint.setShader(new LinearGradient(0,0,0,H,new int[]{alpha(top,bodyAlpha),alpha(bottom,bodyAlpha)},null,Shader.TileMode.CLAMP));
             rect.set(0,0,W,H);canvas.drawRoundRect(rect,rCur,rCur,paint);paint.setShader(null);
             // frozen-blur album-art background (expanded / morphing)
             float morphBg=clamp((H-dp(36))/dp(90),0f,1f);
@@ -767,8 +1049,11 @@ public class IslandService extends Service {
             // No accent wash: One UI cards are flat neutral; accent lives
             // only in the wave/value (UI.md §1.7).
             // inner stroke + top highlight
-            paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(Math.max(1f,density*0.8f));
-            paint.setColor(0x33FFFFFF);rect.inset(paint.getStrokeWidth()/2,paint.getStrokeWidth()/2);
+            paint.setStyle(Paint.Style.STROKE);
+            if(pref("glow",false)){paint.setStrokeWidth(dp(2.2f));paint.setColor(alpha(themeAccent(),(int)(220*scalePref("glow_strength",60))));rect.set(0,0,W,H);canvas.drawRoundRect(rect,rCur,rCur,paint);}
+            if(pref("glow_flash",true)&&System.currentTimeMillis()<glowFlashUntil){paint.setStrokeWidth(dp(2.6f));paint.setColor(alpha(themeAccent(),200));rect.set(0,0,W,H);canvas.drawRoundRect(rect,rCur,rCur,paint);}
+            paint.setStrokeWidth(Math.max(1f,density*(pref("border",true)?0.8f:0.01f)));
+            paint.setColor(pref("border",true)?0x33FFFFFF:0x00000000);rect.inset(paint.getStrokeWidth()/2,paint.getStrokeWidth()/2);
             canvas.drawRoundRect(rect,rCur,rCur,paint);
             paint.setColor(0x26FFFFFF);canvas.drawLine(rCur,1.2f,W-rCur,1.2f,paint);
             paint.setStyle(Paint.Style.FILL);
@@ -776,10 +1061,39 @@ public class IslandService extends Service {
             // SINGLE layout per state, expand AND collapse: expanded
             // content (scaled to current size) until nearly compact,
             // never compact+expanded crossfade ghosting.
-            if(slideOffset!=0f){
-                // Swipe slide: current content exits with the finger,
-                // neighbour enters from the opposite side, clipped to
-                // the pill/card so nothing spills outside the surface.
+            if(slideOffset!=0f&&!expanded&&!peeking&&!slideVertical){
+                // Compact swipe: incoming activity EMERGES from the
+                // connecting bubble. Its surface grows out of the bubble
+                // (height = bubble -> pill), content is clipped to that
+                // growing surface and travels from the bubble into place;
+                // old content fades/shifts opposite. Bubble merges into
+                // the pill (drawBubble shrinks it as prog rises).
+                int dir=slideOffset<0?1:-1;Act nb=neighbor(dir);
+                float span=slideSpan>0?slideSpan:W;
+                float raw=clamp(Math.abs(slideOffset)/Math.max(1f,span),0f,1f);
+                float prog=clamp(raw/0.8f,0f,1f);prog=prog*prog*(3f-2f*prog);
+                canvas.save();Path eclip=new Path();rect.set(0,0,W,H);
+                eclip.addRoundRect(rect,rCur,rCur,Path.Direction.CW);canvas.clipPath(eclip);
+                canvas.saveLayerAlpha(0,0,W,H,(int)(255*(1f-prog)));
+                canvas.translate(-dir*dp(16)*prog,0);drawContent(canvas,a,W,H,morph,big);canvas.restore();
+                if(nb!=null){
+                    float grow=prog*W;
+                    float el=dir>0?W-grow:0f,er=dir>0?W:grow;
+                    float eh=H*(0.72f+0.28f*prog),ey=(H-eh)/2f;
+                    Path surf=new Path();rect.set(el,ey,er,ey+eh);
+                    surf.addRoundRect(rect,eh/2,eh/2,Path.Direction.CW);
+                    paint.setShader(new LinearGradient(0,ey,0,ey+eh,
+                        new int[]{alpha(top,bodyAlpha),alpha(bottom,bodyAlpha)},null,Shader.TileMode.CLAMP));
+                    canvas.drawPath(surf,paint);paint.setShader(null);
+                    canvas.save();canvas.clipPath(surf);
+                    canvas.saveLayerAlpha(0,0,W,H,(int)(255*Math.min(1f,prog*1.8f)));
+                    canvas.translate(dir*(1f-prog)*(W-dp(36)),0);
+                    drawContent(canvas,nb,W,H,morph,big);canvas.restore();
+                    canvas.restore();
+                }
+                canvas.restore();
+            }else if(slideOffset!=0f){
+                // Expanded swipe: stacked-card slide (photo reference).
                 int dir=slideOffset<0?1:-1;Act nb=neighbor(dir);
                 canvas.save();Path sclip=new Path();rect.set(0,0,W,H);
                 sclip.addRoundRect(rect,rCur,rCur,Path.Direction.CW);canvas.clipPath(sclip);
@@ -836,7 +1150,7 @@ public class IslandService extends Service {
                 wTarget=toW;hTarget=toH;applyGeometry();invalidate();
                 if(t<1f)postOnAnimation(this);
                 else{slideAnimating=false;slideOffset=0f;slideVertical=false;
-                    if(commit)cycleKeep(dir);else render(true);}
+                    if(commit){cycleKeep(dir);bubblePopAt=System.currentTimeMillis();}else render(true);}
             }};
             postOnAnimation(step);
         }
@@ -858,14 +1172,24 @@ public class IslandService extends Service {
             float tx=pad+iconS+dp(10);
             float trailW=a.kind==K_MEDIA?dp(46):dp(58);
             if(peek){
-                drawText(c,a.title,tx,cy-dp(3),15f,0xFFFFFFFF,true,W-tx-trailW);
-                drawText(c,a.sub,tx,cy+dp(16),13f,0x99FFFFFF,false,W-tx-trailW);
+                float res=(a.value!=null&&!a.value.isEmpty())?trailW:dp(13);
+                drawText(c,a.title,tx,cy-dp(3),15f,0xFFFFFFFF,true,W-tx-res);
+                if(pref("banner_second",true))drawText(c,a.sub,tx,cy+dp(16),13f,0x99FFFFFF,false,W-tx-res);
             }else if(a.kind==K_IDLE){
-                drawText(c,clockText(),tx,cy+dp(5),14.5f,0xFFFFFFFF,true,dp(70));
+                StringBuilder sb=new StringBuilder();
+                if(pref("idle_time",true))sb.append(clockText());
+                if(pref("idle_date",false)){if(sb.length()>0)sb.append(" · ");sb.append(android.text.format.DateFormat.format("EEE d MMM",new java.util.Date()));}
+                if(pref("idle_alarm",false)){try{android.app.AlarmManager alm=getSystemService(android.app.AlarmManager.class);
+                    android.app.AlarmManager.AlarmClockInfo ai=alm.getNextAlarmClock();
+                    if(ai!=null){if(sb.length()>0)sb.append(" · ⏰ ");sb.append(android.text.format.DateFormat.format("h:mm a",new java.util.Date(ai.getTriggerTime())));}}catch(Exception ignored){}}
+                if(pref("idle_calendar",false)){String ct=nextCalendarText();if(ct!=null){if(sb.length()>0)sb.append(" · ");sb.append(ct);}}
+                if(pref("idle_unread",false)&&unreadCount>0){if(sb.length()>0)sb.append(" · ");sb.append(unreadCount+" unread");}
+                if(sb.length()==0)sb.append(clockText());
+                drawText(c,sb.toString(),tx,cy+dp(5),13f,0xFFFFFFFF,true,W-tx-dp(58));
             }else if(a.kind==K_MEDIA||a.kind==K_NAV||a.kind==K_NOTIF){
                 // Video compact: short label only (thumb + name), value
                 // lives on the right. Timer/power show value, no title.
-                drawText(c,a.title,tx,cy+dp(5),13.5f,0xFFFFFFFF,true,W-tx-(a.kind==K_MEDIA?dp(46):dp(56)));
+                drawText(c,a.title,tx,cy+dp(5),13.5f,0xFFFFFFFF,true,W-tx-(a.kind==K_MEDIA?dp(46):(a.value!=null&&!a.value.isEmpty()?dp(56):dp(13))));
             }
             float rx=W-dp(13);
             if(a.kind==K_MEDIA){text.setTextAlign(Paint.Align.RIGHT);drawText(c,fmtTime(a.pos),rx,cy+dp(5),12.5f,accentCur,true,dp(44));text.setTextAlign(Paint.Align.LEFT);}
@@ -875,13 +1199,12 @@ public class IslandService extends Service {
             }
             else if(a.value!=null&&!a.value.isEmpty()){
                 text.setTextAlign(Paint.Align.RIGHT);drawText(c,a.value,rx,cy+dp(5),13.5f,a.kind==K_TIMER?(a.chronoRunning?0xFFFBBF24:0xFF9AA1AD):accentCur,true,dp(64));text.setTextAlign(Paint.Align.LEFT);
-            }else if(a.kind==K_IDLE&&battery>=0){
+            }else if(a.kind==K_IDLE&&battery>=0&&pref("idle_battery",true)){
                 text.setTextAlign(Paint.Align.RIGHT);drawText(c,battery+"%",rx,cy+dp(5),13f,0xFFC9CED6,true,dp(52));text.setTextAlign(Paint.Align.LEFT);
             }
         }
-        float expandedWidth(Act a){int screenW=getResources().getDisplayMetrics().widthPixels;
-            return Math.min(screenW-dp(24),dp(a.kind==K_POWER?560:620));}
-        float expandedHeight(Act a){return dp(a.kind==K_MEDIA?196:a.kind==K_POWER?140:a.kind==K_TIMER?164:a.kind==K_NAV?156:(a.replyIntent!=null?172:a.progMax>0?144:132));}
+        float expandedWidth(Act a){return expandedCapW(a);}
+        float expandedHeight(Act a){return expandedCapH(a);}
         void drawExpanded(Canvas c,Act a,float W,float H,float morph){
             int alpha=(int)(255*clamp(morph/0.55f,0,1));
             // Layer only mid-morph: steady expanded redraws (wave tick)
@@ -899,7 +1222,7 @@ public class IslandService extends Service {
                 // with output icon top-right, bold title under it, wavy
                 // seek with thumb, elapsed/total under the ends, bottom
                 // row: + | prev pause next (dark circles) | cast.
-                String topLabel=mediaAppLabel(a);
+                String rl=routeLabel();String topLabel=rl!=null?rl:mediaAppLabel(a);
                 drawText(c,topLabel,pad,pad+dp(14),12.5f,0xE6FFFFFF,false,W-2*pad-dp(44));
                 drawOutputIcon(c,W-pad-dp(13),pad+dp(10),dp(10),0xFFFFFFFF);
                 if(pref("character",false))drawCharacter(c,W-pad-dp(46),pad+dp(12),dp(13));
@@ -912,7 +1235,7 @@ public class IslandService extends Service {
                     drawGlowWaveProgress(c,pad,sy,W-2*pad,frac,accentCur,mediaPlaying,-1f);
                     c.save();Path wclip=new Path();rect.set(0,0,W,H);
                     wclip.addRoundRect(rect,rCur,rCur,Path.Direction.CW);c.clipPath(wclip);
-                    drawFlowWave(c,dp(2),H,W-dp(4),dp(4),frac,accentCur);
+                    if(!pref("apple_music",false))drawFlowWave(c,dp(2),H,W-dp(4),dp(4),frac,accentCur);
                     c.restore();
                 }
                 drawText(c,fmtTime(a.pos),pad,sy+dp(24),11.5f,0xFFD6DAE1,true,dp(50));
@@ -934,14 +1257,23 @@ public class IslandService extends Service {
                 drawText(c,sub,tx,pad+dp(54),13.5f,subInk,false,W-tx-pad-dp(90));
                 float tf=a.chronoDown?(a.chronoTotal>0?clamp(1f-(float)chronoValueMs(a)/a.chronoTotal,0,1):-1f)
                                      :(chronoValueMs(a)%60000)/60000f;
-                drawGlowWaveProgress(c,pad,H-dp(72),W-2*pad,tf,0xFFF59E0B,a.chronoRunning,-1f);
+                if(pref("waveform",true))drawGlowWaveProgress(c,pad,H-dp(52),W-2*pad,tf,0xFFF59E0B,a.chronoRunning,-1f);
                 drawTimerActions(c,a,W,H,light);
             }else{
                 float iconS=dp(44);drawLead(c,a,pad,pad,iconS,dp(13));
                 float tx=pad+iconS+dp(14);
                 float reserve=a.kind==K_POWER?dp(150):dp(70);
                 drawText(c,a.title,tx,pad+dp(22),17.5f,0xFFFFFFFF,true,W-tx-pad-reserve);
-                drawText(c,a.sub,tx,pad+dp(46),13.5f,0xFFB8BDC7,false,W-tx-pad-reserve);
+                if(a.kind==K_NOTIF&&a.fullText!=null&&a.fullText.length()>0&&!locked){
+                    // preview-then-decide: full message text, wrapped
+                    text.setTextSize(dp(13.5f));text.setColor(0xFFB8BDC7);
+                    text.setTypeface(Typeface.create("sans-serif",Typeface.NORMAL));
+                    android.text.StaticLayout sl=android.text.StaticLayout.Builder.obtain(a.fullText,0,a.fullText.length(),new android.text.TextPaint(text),(int)(W-tx-pad))
+                        .setMaxLines(prefI("message_lines",3)).setEllipsize(android.text.TextUtils.TruncateAt.END).build();
+                    c.save();c.translate(tx,pad+dp(34));sl.draw(c);c.restore();
+                }else if(a.kind==K_NOTIF&&locked){
+                    drawText(c,"Message hidden on lockscreen",tx,pad+dp(46),13.5f,0xFFB8BDC7,false,W-tx-pad-reserve);
+                }else drawText(c,a.sub,tx,pad+dp(46),13.5f,0xFFB8BDC7,false,W-tx-pad-reserve);
                 if(a.kind==K_POWER)drawPowerExpanded(c,a,W,H,pad);
                 else if(a.value!=null&&!a.value.isEmpty()){
                     text.setTextAlign(Paint.Align.RIGHT);drawText(c,a.value,W-pad,pad+dp(24),17f,accentCur,true,dp(52));text.setTextAlign(Paint.Align.LEFT);
@@ -949,7 +1281,7 @@ public class IslandService extends Service {
                 if(a.kind==K_NOTIF)drawNotifActions(c,a,W,H,pad);
                 if(a.kind!=K_POWER&&a.progMax>0&&a.prog>=0){ // real route/download progress, wave only
                     float f=clamp((float)a.prog/a.progMax,0,1);
-                    drawWaveProgress(c,pad,H-dp(52),W-2*pad,f,a.accent,true,-1f);
+                    if(pref("waveform",true))drawWaveProgress(c,pad,H-dp(52),W-2*pad,f,a.accent,true,-1f);
                     drawText(c,Math.round(f*100)+(a.kind==K_NAV?"% of route":"% complete"),pad,H-dp(22),11.5f,0xFF9AA1AD,true,dp(140));
                 }
             }
@@ -962,7 +1294,7 @@ public class IslandService extends Service {
         void drawNotifActions(Canvas c,Act a,float W,float H,float pad){
             float y=H-dp(46);float x=pad;
             // notification own actions first (max2), then reply suggestions
-            if(a.actLabels!=null)for(int i=0;i<Math.min(2,a.actLabels.length);i++){
+            if(a.actLabels!=null)for(int i=0;i<Math.min(4,a.actLabels.length);i++){
                 if(a.actLabels[i]==null||a.actLabels[i].isEmpty())continue;
                 x=drawChip(c,a.actLabels[i],x,y,0xFF2A2D33,0xFFFFFFFF,W-pad);if(x<0)return;}
             for(String ch:replyChips(a)){x=drawChip(c,ch,x,y,alpha(a.accent,64),0xFFFFFFFF,W-pad);if(x<0)return;}
@@ -976,6 +1308,12 @@ public class IslandService extends Service {
             c.drawRoundRect(rect,dp(16),dp(16),paint);
             text.setTextAlign(Paint.Align.CENTER);drawText(c,label,x+w/2,y+dp(21),12.5f,fg,true,w-dp(14));
             text.setTextAlign(Paint.Align.LEFT);return x+w+dp(8);
+        }
+        void openReplyKeyboard(Act a){
+            IslandService.replyAct=a;expanded=false;render(true);
+            Intent i=new Intent(getContext(),MainActivity.class);
+            i.putExtra("reply",true);i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(i);
         }
         boolean sendReply(Act a,String msg){
             if(a.replyIntent==null||a.replyKey==null)return false;
@@ -1073,7 +1411,8 @@ public class IslandService extends Service {
                 c.drawRoundRect(rect,radius,radius,paint);paint.setStyle(Paint.Style.FILL);return;
             }
             paint.setColor(alpha(a.accent,52));rect.set(x,y,x+size,y+size);c.drawRoundRect(rect,radius,radius,paint);
-            drawVectorIcon(c,a.kind,x+size/2,y+size/2,size*0.34f,a.accent);
+            if(a.glyph!=null)drawGlyph(c,a.glyph,x+size/2,y+size/2,size*0.36f,a.accent);
+            else drawVectorIcon(c,a.kind,x+size/2,y+size/2,size*0.34f,a.accent);
         }
         void drawVectorIcon(Canvas c,int kind,float cx,float cy,float r,int color){
             paint.setColor(color);paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(Math.max(1.6f,density*1.7f));
@@ -1086,6 +1425,81 @@ public class IslandService extends Service {
             else if(kind==K_NOTIF){rect.set(cx-r,cy-r*0.68f,cx+r,cy+r*0.68f);c.drawRoundRect(rect,r*0.28f,r*0.28f,paint);
                 c.drawLine(cx-r,cy-r*0.55f,cx,cy+r*0.22f,paint);c.drawLine(cx+r,cy-r*0.55f,cx,cy+r*0.22f,paint);}
             else{c.drawCircle(cx,cy,r*0.72f,paint);paint.setStyle(Paint.Style.FILL);c.drawCircle(cx,cy,r*0.22f,paint);}
+            paint.setStyle(Paint.Style.FILL);
+        }
+        // Real glyph per glimpse (v0.55 drew an envelope for Wi-Fi/silent).
+        void drawGlyph(Canvas c,String g,float cx,float cy,float r,int color){
+            paint.setColor(color);paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(1.6f,density*1.8f));
+            paint.setStrokeCap(Paint.Cap.ROUND);paint.setStrokeJoin(Paint.Join.ROUND);
+            Path p=new Path();
+            if(g.equals("wifi")||g.equals("hotspot")){
+                for(int i=0;i<3;i++){float rr=r*(0.45f+i*0.34f);
+                    rect.set(cx-rr,cy+r*0.55f-rr,cx+rr,cy+r*0.55f+rr);
+                    c.drawArc(rect,-135,90,false,paint);}
+                paint.setStyle(Paint.Style.FILL);c.drawCircle(cx,cy+r*0.55f,r*0.14f,paint);
+            }else if(g.equals("silent")||g.equals("ring")){
+                p.moveTo(cx-r*0.55f,cy+r*0.45f);p.lineTo(cx-r*0.55f,cy-r*0.1f);
+                p.quadTo(cx-r*0.55f,cy-r*0.75f,cx,cy-r*0.75f);
+                p.quadTo(cx+r*0.55f,cy-r*0.75f,cx+r*0.55f,cy-r*0.1f);
+                p.lineTo(cx+r*0.55f,cy+r*0.45f);p.close();c.drawPath(p,paint);
+                c.drawLine(cx-r*0.75f,cy+r*0.45f,cx+r*0.75f,cy+r*0.45f,paint);
+                paint.setStyle(Paint.Style.FILL);c.drawCircle(cx,cy+r*0.72f,r*0.15f,paint);
+                if(g.equals("silent")){paint.setStyle(Paint.Style.STROKE);
+                    c.drawLine(cx-r*0.85f,cy+r*0.85f,cx+r*0.85f,cy-r*0.85f,paint);}
+            }else if(g.equals("vibrate")){
+                rect.set(cx-r*0.34f,cy-r*0.8f,cx+r*0.34f,cy+r*0.8f);
+                c.drawRoundRect(rect,r*0.18f,r*0.18f,paint);
+                c.drawLine(cx-r*0.72f,cy-r*0.45f,cx-r*0.72f,cy+r*0.45f,paint);
+                c.drawLine(cx+r*0.72f,cy-r*0.45f,cx+r*0.72f,cy+r*0.45f,paint);
+            }else if(g.equals("airplane")){
+                paint.setStyle(Paint.Style.FILL);
+                p.moveTo(cx+r*0.9f,cy-r*0.9f);p.lineTo(cx-r*0.15f,cy+r*0.05f);
+                p.lineTo(cx-r*0.9f,cy-r*0.05f);p.lineTo(cx-r*0.75f,cy+r*0.3f);
+                p.lineTo(cx-r*0.05f,cy+r*0.35f);p.lineTo(cx-r*0.35f,cy+r*0.9f);
+                p.lineTo(cx-r*0.02f,cy+r*0.9f);p.lineTo(cx+r*0.45f,cy+r*0.42f);
+                p.lineTo(cx+r*0.9f,cy+r*0.25f);p.close();c.drawPath(p,paint);
+            }else if(g.equals("bt")){
+                p.moveTo(cx-r*0.35f,cy-r*0.85f);p.lineTo(cx+r*0.55f,cy-r*0.2f);
+                p.lineTo(cx-r*0.35f,cy+r*0.45f);p.lineTo(cx-r*0.35f,cy-r*0.85f);
+                p.moveTo(cx-r*0.35f,cy+r*0.85f);p.lineTo(cx+r*0.55f,cy+r*0.2f);
+                p.lineTo(cx-r*0.35f,cy-r*0.45f);c.drawPath(p,paint);
+                c.drawLine(cx-r*0.35f,cy-r*0.85f,cx-r*0.35f,cy+r*0.85f,paint);
+            }else if(g.equals("headset")){
+                rect.set(cx-r*0.8f,cy-r*0.75f,cx+r*0.8f,cy+r*0.85f);
+                c.drawArc(rect,180,180,false,paint);
+                paint.setStyle(Paint.Style.FILL);
+                rect.set(cx-r*0.95f,cy-r*0.05f,cx-r*0.55f,cy+r*0.75f);c.drawRoundRect(rect,r*0.18f,r*0.18f,paint);
+                rect.set(cx+r*0.55f,cy-r*0.05f,cx+r*0.95f,cy+r*0.75f);c.drawRoundRect(rect,r*0.18f,r*0.18f,paint);
+            }else if(g.equals("nfc")){
+                for(int i=0;i<3;i++){float rr=r*(0.35f+i*0.32f);
+                    rect.set(cx-r*0.5f-rr,cy-rr,cx-r*0.5f+rr,cy+rr);
+                    c.drawArc(rect,-55,110,false,paint);}
+            }else if(g.equals("volume")){
+                paint.setStyle(Paint.Style.FILL);
+                p.moveTo(cx-r*0.85f,cy-r*0.28f);p.lineTo(cx-r*0.4f,cy-r*0.28f);
+                p.lineTo(cx+r*0.05f,cy-r*0.75f);p.lineTo(cx+r*0.05f,cy+r*0.75f);
+                p.lineTo(cx-r*0.4f,cy+r*0.28f);p.lineTo(cx-r*0.85f,cy+r*0.28f);
+                p.close();c.drawPath(p,paint);paint.setStyle(Paint.Style.STROKE);
+                rect.set(cx-r*0.05f,cy-r*0.55f,cx+r*1.05f,cy+r*0.55f);
+                c.drawArc(rect,-50,100,false,paint);
+            }else if(g.equals("unlock")){
+                rect.set(cx-r*0.6f,cy-r*0.05f,cx+r*0.6f,cy+r*0.85f);
+                c.drawRoundRect(rect,r*0.2f,r*0.2f,paint);
+                rect.set(cx-r*0.38f,cy-r*0.85f,cx+r*0.38f,cy+r*0.25f);
+                c.drawArc(rect,180,150,false,paint);
+                paint.setStyle(Paint.Style.FILL);c.drawCircle(cx,cy+r*0.4f,r*0.14f,paint);
+            }else if(g.equals("vpn")){
+                p.moveTo(cx,cy-r*0.9f);p.lineTo(cx+r*0.7f,cy-r*0.55f);
+                p.lineTo(cx+r*0.7f,cy+r*0.15f);p.quadTo(cx+r*0.7f,cy+r*0.7f,cx,cy+r*0.95f);
+                p.quadTo(cx-r*0.7f,cy+r*0.7f,cx-r*0.7f,cy+r*0.15f);
+                p.lineTo(cx-r*0.7f,cy-r*0.55f);p.close();c.drawPath(p,paint);
+            }else if(g.equals("net")){
+                c.drawCircle(cx,cy,r*0.85f,paint);
+                rect.set(cx-r*0.42f,cy-r*0.85f,cx+r*0.42f,cy+r*0.85f);
+                c.drawOval(rect,paint);c.drawLine(cx-r*0.85f,cy,cx+r*0.85f,cy,paint);
+            }else if(g.equals("power"))drawVectorIcon(c,K_POWER,cx,cy,r,color);
+            else drawVectorIcon(c,K_NOTIF,cx,cy,r,color);
             paint.setStyle(Paint.Style.FILL);
         }
         void drawWave(Canvas c,float x,float cy,float widthDp,int color){
@@ -1118,7 +1532,7 @@ public class IslandService extends Service {
         }
         // UI.md §3.2: the ONE wave. frac<0 = indeterminate flowing hills,
         // frac>=0 = filled hills to the edge, muted hills after.
-        float compactWaveFrac(Act a){
+        float compactWaveFrac(Act a){if(!pref("waveform",true))return -2f;
             if(a.kind==K_MEDIA)return pref("waveform",true)?-1f:-2f;
             if(a.kind==K_TIMER)return a.chronoDown?(a.chronoTotal>0?clamp(1f-(float)chronoValueMs(a)/a.chronoTotal,0,1):-1f):(chronoValueMs(a)%60000)/60000f;
             if(a.kind==K_POWER)return battery>=0?battery/100f:-1f;
@@ -1265,7 +1679,7 @@ public class IslandService extends Service {
             drawText(c,etaLab,W-pad,rowY+dp(17),11f,0xFF9AA1AD,false,dp(190));
             text.setTextAlign(Paint.Align.LEFT);
             float f=battery>=0?battery/100f:0;
-            drawGlowWaveProgress(c,pad,H-dp(24),W-2*pad,f,a.accent,charging,target<100?target/100f:-1f);
+            if(pref("waveform",true))drawGlowWaveProgress(c,pad,H-dp(24),W-2*pad,f,a.accent,charging,target<100?target/100f:-1f);
         }
         void drawWaveSeek(Canvas c,float x,float cy,float width,float frac){
             int bars=44;float bw=dp(3.2f);float gap=(width-bars*bw)/(bars-1);
@@ -1332,23 +1746,52 @@ public class IslandService extends Service {
             c.drawCircle(cx-r*0.58f,cy+r*0.22f,r*0.16f,paint);
             c.drawCircle(cx+r*0.58f,cy+r*0.22f,r*0.16f,paint);
         }
+        float bs0(){int b=bubbleSize();return b>0?b:hCur;}
         void drawBubble(Canvas c){
-            if(queue.size()<2||expanded)return;Act next=queue.get((cur+1)%queue.size());
-            float bs=dp(36),x=wCur+dp(2),y=(hCur-bs)/2;
-            // Connecting pills (mukto last photo): liquid metaball neck
-            // joins pill and bubble, not two separate circles.
-            paint.setShader(null);paint.setColor(0xFF000000);
-            Path neck=new Path();float px=wCur-dp(10),bx=x+bs*0.28f,cy=hCur/2f;
-            neck.moveTo(px,cy-dp(13));neck.quadTo(wCur+dp(4),cy-dp(6),bx,y+dp(4));
-            neck.lineTo(bx,y+bs-dp(4));neck.quadTo(wCur+dp(4),cy+dp(6),px,cy+dp(13));neck.close();
+            if(queue.size()<2||expanded||!pref("bubble_show",true))return;Act next=queue.get((cur+1)%queue.size());
+            // Swipe-left emergence: bubble swells + neck thickens while
+            // its icon transfers into the pill (fades as it arrives).
+            float span=slideSpan>0?slideSpan:wCur;
+            float raw=(!expanded&&slideOffset!=0f)?clamp(Math.abs(slideOffset)/Math.max(1f,span),0f,1f):0f;
+            float prog=clamp(raw/0.8f,0f,1f);prog=prog*prog*(3f-2f*prog);
+            // Swipe-left: bubble is the source - it merges into the pill.
+            // Swipe-right: old activity exits into the bubble - it swells.
+            float merge=slideOffset<0?(1f-0.5f*prog):(1f+0.14f*(float)Math.sin(prog*Math.PI));
+            float pop=1f;long popAge=System.currentTimeMillis()-bubblePopAt;
+            if(popAge>=0&&popAge<340){float t=popAge/340f;
+                pop=0.55f+0.45f*(1f-(1f-t)*(1f-t)*(1f-t))+0.08f*(float)Math.sin(t*Math.PI)*(1f-t);
+                postInvalidateDelayed(16);}
+            float bs=bs0()*merge*pop,x=bubbleLeft()-(bs-bs0())/2,y=(hCur-bs)/2;
+            // SAME material as pill body (theme/glass/opacity): opaque
+            // black bubble beside a glass pill was the photo mismatch.
+            int theme=prefI("theme",0);
+            int top=!pref("glass",true)||theme==0?0xFF000000:theme==2?0xFF0A0A0C:theme==3?blend(0xFF101828,accentCur,0.18f):theme==4?blend(0xFF160A24,themeAccent(),0.25f):0xFF000000;
+            int bot=!pref("glass",true)||theme==0?0xFF000000:theme==2?0xFF050506:theme==3?0xFF0B1220:theme==4?0xFF0A0618:0xFF000000;
+            int ba=(int)(255*scalePref("opacity",100)*scalePref("bubble_opacity",100));
+            paint.setShader(new LinearGradient(0,y,0,y+bs,new int[]{alpha(top,ba),alpha(bot,ba)},null,Shader.TileMode.CLAMP));
+            // Symmetric liquid neck: mirrored concave curves top/bottom,
+            // centred on pill axis, thickens mid-swipe.
+            float cy=hCur/2f,nh=bs*(0.26f+0.16f*(float)Math.sin(prog*Math.PI));
+            float px=wCur-dp(8),bx=x+bs*0.30f,mx=(px+bx)/2f;
+            Path neck=new Path();
+            neck.moveTo(px,cy-nh);neck.quadTo(mx,cy-nh*0.42f,bx,cy-nh*0.88f);
+            neck.lineTo(bx,cy+nh*0.88f);neck.quadTo(mx,cy+nh*0.42f,px,cy+nh);neck.close();
             c.drawPath(neck,paint);
-            paint.setColor(0x40000000);c.drawCircle(x+bs/2,y+bs/2+dp(3),bs/2,paint);
-            paint.setAlpha(255);paint.setShader(new LinearGradient(0,0,0,bs,new int[]{0xFF101114,0xFF000000},null,Shader.TileMode.CLAMP));
+            paint.setShader(new LinearGradient(0,y,0,y+bs,new int[]{alpha(top,ba),alpha(bot,ba)},null,Shader.TileMode.CLAMP));
             c.drawCircle(x+bs/2,y+bs/2,bs/2,paint);paint.setShader(null);
-            float iconS=dp(28);drawLead(c,next,x+(bs-iconS)/2,y+(bs-iconS)/2,iconS,iconS/2);
+            paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(Math.max(1f,density*0.8f));
+            paint.setColor(pref("border",true)?0x33FFFFFF:0x00000000);
+            c.drawCircle(x+bs/2,y+bs/2,bs/2-paint.getStrokeWidth()/2,paint);paint.setStyle(Paint.Style.FILL);
+            float iconS=bs*0.74f;
+            if(slideOffset>=0||prog<0.85f){c.saveLayerAlpha(x,y,x+bs,y+bs,(int)(255*(slideOffset<0?1f-prog/0.85f:1f)));
+                drawLead(c,next,x+(bs-iconS)/2,y+(bs-iconS)/2,iconS,iconS/2);c.restore();}
+            if(queue.size()>2&&pref("count_badge",true)){paint.setColor(0xFF3B82F6);c.drawCircle(x+bs-dp(2),y+dp(2),dp(10),paint);
+                text.setTextAlign(Paint.Align.CENTER);
+                drawText(c,"+"+(queue.size()-2),x+bs-dp(2),y+dp(6),10.5f,0xFFFFFFFF,true,dp(20));
+                text.setTextAlign(Paint.Align.LEFT);}
         }
         void drawText(Canvas c,String s,float x,float y,float sp,int color,boolean medium,float maxW){
-            if(s==null)s="";text.setColor(color);text.setTextSize(dp(sp));
+            if(s==null)s="";text.setColor(color);text.setTextSize(dp(sp*scalePref("text_size",100)));
             text.setTypeface(Typeface.create(medium?"sans-serif-medium":"sans-serif",Typeface.NORMAL));
             text.setLetterSpacing(medium?0.005f:0f);
             String out=s;
@@ -1365,7 +1808,11 @@ public class IslandService extends Service {
                 case MotionEvent.ACTION_DOWN:
                     downX=e.getRawX();downY=e.getRawY();downT=System.currentTimeMillis();
                     swiped=false;longPressed=false;pressed=true;axisLock=0;thresholdHaptic=false;slideVertical=false;
-                    slideVel=0f;lastMoveX=e.getRawX();lastMoveY=e.getRawY();lastMoveT=downT;baseW=wCur;baseH=hCur;
+                    slideVel=0f;lastMoveX=e.getRawX();lastMoveY=e.getRawY();lastMoveT=downT;baseW=wCur;baseH=hCur;slideSpan=expanded?baseH:baseW;
+                    // Long-press drag was dead code: runnable existed but
+                    // was never scheduled. Schedule it; any axis-locked
+                    // swipe cancels it below.
+                    h.removeCallbacks(longPress);h.postDelayed(longPress,380);
                     invalidate();return true;
                 case MotionEvent.ACTION_MOVE:{
                     float dx=e.getRawX()-downX,dy=e.getRawY()-downY;
@@ -1390,6 +1837,13 @@ public class IslandService extends Service {
                         }
                         if(expanded&&queue.size()>1&&axisLock==2)slideVertical=true;
                     }
+                    if(axisLock!=0)h.removeCallbacks(longPress);
+                    // Expanded deep pull-down = multi-window drag (normal
+                    // vertical swipe still cycles stacked cards; only a
+                    // pull past 150dp converts to zone drag).
+                    if(slideVertical&&dy>dp(150)&&dragHasApp()){
+                        slideOffset=0f;wCur=baseW;hCur=baseH;slideVertical=false;
+                        beginZoneDrag(dx,dy);return true;}
                     if(axisLock==1||(axisLock==2&&slideVertical)){
                         // Finger-tracking slide. Single activity = rubber-band.
                         float damp=queue.size()>1?0.92f:0.32f;
@@ -1404,12 +1858,12 @@ public class IslandService extends Service {
                             applyGeometry();
                             boolean over=Math.abs(slideOffset)>span*0.28f;
                             if(over&&!thresholdHaptic){thresholdHaptic=true;
-                                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);}
+                                IslandService.this.haptic(this,HapticFeedbackConstants.CLOCK_TICK);}
                             if(!over)thresholdHaptic=false;
                         }
                         invalidate();return true;
                     }
-                    if(axisLock==2&&dy>dp(64)&&dragHasApp()&&!slideVertical){
+                    if(axisLock==2&&dy>dp(48)&&dragHasApp()&&!slideVertical){
                         h.removeCallbacks(longPress);beginZoneDrag(dx,dy);return true;}
                     return true;}
                 case MotionEvent.ACTION_CANCEL:{
@@ -1424,6 +1878,12 @@ public class IslandService extends Service {
                     if((axisLock==1||slideVertical)&&slideOffset!=0f){
                         int dir=slideOffset<0?1:-1;
                         float span=slideVertical?baseH:baseW;
+                        int swipeAct=prefI("swipe_action",0);
+                        if(!expanded&&swipeAct==1&&Math.abs(slideOffset)>span*0.28f&&mediaCtl!=null){
+                            if(dir>0)mediaCtl.getTransportControls().skipToNext();else mediaCtl.getTransportControls().skipToPrevious();
+                            settleSlide(false,dir);axisLock=0;return true;}
+                        if(!expanded&&swipeAct==2&&Math.abs(slideOffset)>span*0.28f){
+                            slideOffset=0f;dismissCurrent();axisLock=0;return true;}
                         boolean commit=queue.size()>1&&(Math.abs(slideOffset)>span*0.28f
                             ||(Math.abs(slideVel)>650f&&Math.signum(slideVel)==Math.signum(slideOffset)&&Math.abs(slideOffset)>dp(18)));
                         settleSlide(commit,dir);axisLock=0;return true;
@@ -1436,13 +1896,17 @@ public class IslandService extends Service {
                         axisLock=0;return true;
                     }
                     axisLock=0;
-                    if(queue.size()>1&&!expanded&&x>wCur){cycleKeep(1);return true;}
+                    if(queue.size()>1&&!expanded&&x>wCur+bubbleGap()/2f){slideSpan=wCur;slideOffset=-dp(2);settleSlide(true,1);return true;}
                     if(expanded){handleExpandedTap(x,y);return true;}
-                    if(System.currentTimeMillis()-downT<400){expanded=!expanded;peeking=false;performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);render(true);}
+                    if(System.currentTimeMillis()-downT<400){IslandService.this.haptic(this,HapticFeedbackConstants.VIRTUAL_KEY);
+                        if(prefI("tap_action",0)==1&&dragHasApp())openApp(false);else{expanded=!expanded;peeking=false;render(true);}}
                     return true;}
             }
             return true;
         }
+        void openTorchBrightness(){
+            try{Intent i=new Intent(getContext(),MainActivity.class);i.putExtra("torch",true);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);getContext().startActivity(i);}catch(Exception ignored){}}
         boolean handleCompactMediaTap(float x,float y){
             float cy=hCur/2f,W=wCur;
             if(dist(x,y,W-dp(78),cy)<dp(17)){if(mediaCtl!=null)mediaCtl.getTransportControls().skipToPrevious();return true;}
@@ -1484,26 +1948,28 @@ public class IslandService extends Service {
                     boolean primary=lb.contains("stop")||lb.contains("pause")||lb.contains("resume");
                     boolean hit=primary?(x>W-dp(120)&&y<dp(56)):(x<dp(120)&&y>H-dp(56));
                     if(hit){try{if(a.actIntents!=null&&a.actIntents[i]!=null)a.actIntents[i].send();}catch(Exception ignored){}
-                        performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                        IslandService.this.haptic(this,HapticFeedbackConstants.VIRTUAL_KEY);
                         h.removeCallbacks(autoCollapse);h.postDelayed(autoCollapse,7000);return true;}}
-                if(y<dp(80)&&x<W-dp(120)){if(a.open!=null){try{a.open.send();}catch(Exception ignored){}}expanded=false;render(true);return true;}
+                if(y<dp(80)&&x<W-dp(120)){if("torch".equals(a.id)){openTorchBrightness();expanded=false;render(true);return true;}
+            if(a.open!=null){try{a.open.send();}catch(Exception ignored){}}expanded=false;render(true);return true;}
                 expanded=false;render(true);return true;
             }
             if(a.kind==K_NOTIF&&y>H-dp(54)){
                 // chips row hit-test mirrors drawNotifActions layout
                 float cx2=dp(18);text.setTextSize(dp(12.5f));
-                if(a.actLabels!=null)for(int i=0;i<Math.min(2,a.actLabels.length);i++){
+                if(a.actLabels!=null)for(int i=0;i<Math.min(4,a.actLabels.length);i++){
                     float w=Math.min(dp(150),text.measureText(a.actLabels[i])+dp(26));
                     if(x>=cx2&&x<=cx2+w){try{if(a.actIntents[i]!=null)a.actIntents[i].send();}catch(Exception ignored){}
                         expanded=false;render(true);return true;}cx2+=w+dp(8);}
                 for(String ch:replyChips(a)){
                     float w=Math.min(dp(150),text.measureText(ch)+dp(26));
                     if(x>=cx2&&x<=cx2+w){if(sendReply(a,ch)){expanded=false;removeById(a.id);}return true;}cx2+=w+dp(8);}
-                if(a.replyIntent!=null&&x>=cx2){openApp(false);return true;}
+                if(a.replyIntent!=null&&x>=cx2){openReplyKeyboard(a);return true;}
                 return true;
             }
             if(pref("character",false)&&dist(x,y,W-dp(38),dp(40))<dp(28)){
                 emotion=(emotion+1)%7;emotionUntil=System.currentTimeMillis()+2600;invalidate();return true;}
+            if("torch".equals(a.id)){openTorchBrightness();expanded=false;render(true);return true;}
             if(a.open!=null){try{a.open.send();}catch(Exception ignored){}}
             expanded=false;render(true);return true;
         }

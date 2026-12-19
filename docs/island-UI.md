@@ -160,3 +160,28 @@ dismisses only dismissible, compact slide-down = multi-window drag
 (expanded down-swipe cycles instead). Expanded music = photo layout:
 art background, output/app row top, bold title, wavy seek, elapsed/total,
 bottom row + / prev-pause-next dark circles / cast.
+
+### v0.55 symmetry + emergence (mukto photos 2026-12-19)
+- Whole connecting unit (pill+neck+bubble) exactly top-centre, not pill alone.
+- Bubble diameter capped at pill height, vertically centred, SAME material
+  (theme/glass/opacity) as pill; neck is mirrored concave liquid curves.
+- Compact swipe / bubble tap: incoming activity emerges from the bubble —
+  surface grows out of bubble side, icon travels bubble→lead, bubble swells,
+  neck thickens, old content exits opposite. Expanded keeps stacked slide.
+
+## v0.57 symmetry / glimpse expiry (2026-12-19)
+- Bubble diameter = pill height exactly, overlaps pill edge 4dp, neck symmetric; whole unit (pill+bubble) top-centre; press-scale about unit centre.
+- Compact pill and peek banner shrink-wrap measured content (no empty right half).
+- Glimpses (Wi-Fi, silent/vibrate/ring, volume, airplane, hotspot, NFC, BT, headset, net, VPN, unlock) are transient: one at a time, own per-activity expiry = peek time, then removed completely; island hides if nothing else is live. Same for unplugged/low-battery power peek. Charging stays.
+- Each glimpse has its own glyph (Wi-Fi arcs, bell-slash silent, speaker volume, bolt power...) — never the envelope.
+- Compact swipe: incoming surface grows out of the bubble (clipped reveal, content travels from bubble), bubble merges into pill; after commit the new bubble pops out elastically.
+- Island auto-starts after reinstall/update via notification-listener connect, unless user pressed Stop island / tile off.
+
+## v0.58 geometry rule (mukto portrait photos 2026-12-19)
+- Expanded caps are orientation-aware: portrait media 460 / power 420 /
+  other 440 dp; landscape 620 / 560 dp. A fixed 620 dp cap is a slab in
+  portrait. Timer card 132 dp portrait / 148 landscape.
+- Connecting pill: bubble smaller than pill (height-6 dp), real 7 dp
+  gap, liquid neck only. Bubble = pill height overlapping = one fused
+  pill, rejected.
+- Compact timer/power shrink-wrap measured text; no empty middle.

@@ -21,5 +21,5 @@
 - v0.26 perf install + RAM re-measure (target PSS well under 74.6MB).
 - True native multi-window via ROM SystemUI/priv-app APIs (overlay bounds best-effort).
 - Lockscreen clock/Now Bar adaptive tint (ROM), timer/call/recording activities, per-event Extra Features switches, fullscreen hide, clean-flash gate.
-- GitHub repo `muktoxxx/Omni-Island` after owner tap.
+- GitHub repo `muktoxxx/NowIsland` after owner tap.
 - v0.31: Maps route progress bar + ETA, pure-black mode, timer/call categories, old APKs deleted.
