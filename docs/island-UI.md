@@ -185,3 +185,47 @@ bottom row + / prev-pause-next dark circles / cast.
   gap, liquid neck only. Bubble = pill height overlapping = one fused
   pill, rejected.
 - Compact timer/power shrink-wrap measured text; no empty middle.
+
+## v0.61 morph twitch fix (2026-12-19)
+- Open/close morph is ONE deterministic time-based progress
+  (smootherstep, 400ms expand / 340ms collapse, zero end velocity, no
+  overshoot) shared by width/height/corner. No per-axis spring ODE.
+- Content updates (media position, charging watts, notifications)
+  never snap geometry mid-morph; they retarget from current size.
+- Pill centres on the actual laid-out view width, not requested
+  window width (async updateViewLayout shifted it for a frame).
+- Bubble size = compact pill height, never current morph height;
+  bubble space reserved while expanded so window formula is stable.
+- Press squash is time-based (90ms), not per-draw stepping.
+
+## v0.62/v0.63 twitch root cause (frame capture 2026-12-19)
+- v0.61 still twitched: screenrecord frames showed the pill jumping
+  ~490px right for 3 frames on expand. Cause: CENTER_HORIZONTAL
+  gravity - SurfaceFlinger applied the window resize before the
+  recentring, pill drawn centred in the NEW width at the OLD origin.
+- Fix: gravity TOP|LEFT, constant lp.x anchored to a fixed virtual
+  width (fixedWinW), pillLeft() from that same fixed width, window
+  width always fixedWinW. Height may vary (top-anchored, lag clips
+  only). Window origin and pill local coords never move with state.
+- Content: compact fades out morph 0..0.3 anchored top row; expanded
+  fades in 0.25..0.75, drawn at final size reveal-clipped to the
+  morphing card (no non-uniform squish, no double-drawn ghost text).
+- Bubble morph-gated (fade/scale, compact axis), not expanded-flag
+  gated (vanished on expand, popped mid-card on collapse).
+- Peek timer must not delete a card the user expanded during peek.
+- Transparent side areas of the fixed-width window return false on
+  touch DOWN (tap-through unverified on device).
+
+## Placement / minimize (v0.64, mukto: "blocking some view")
+Research: ColorOS Aqua Dynamics = status-bar bubble/card, swipe up/left/right
+collapses; HyperOS Super Island = auto-hide TTL, "less in landscape", swipe
+side to hide, per-app spotlight off; Apple Live Activities = compact/minimal
+presentations, swipe to hide, per-app off (iPad: lock-screen only, no island).
+Implemented: Placement mode (Smart tuck default / Below status bar / Top left /
+Top right). Smart tuck overlaps compact pill 11dp into the status-bar strip
+(16dp minimized), expanded card stays below. Auto-minimize after 6s default
+(3s landscape, never call/nav/recording, stays full on home screen) to
+Icon+value / Icon only / Hidden-until-next-event. Swipe up compact =
+minimize, again = hide until next event; tap mini = restore; new peek/track
+restores. Settled minimized window shrinks to the mini pill (225x94px vs
+1212x106) so transparent area stops eating touches over the app.

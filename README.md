@@ -8,11 +8,13 @@ Author: mukto
 
 ## Status
 
-Prototype `IslandProto` — v0.60 installed on tablet (SM-X940). v0.60 applies
-review fixes: native One UI multi-window drag (long-press pill/card, system
-drop UI, no custom zones), call priority, smooth media position, no
-per-frame window resize, no constant polling, callback cleanup, outside-tap
-collapse. Native drag hands-on verification is still pending — not claimed. This repository is the clean-room
+Prototype `IslandProto` — v0.66 installed on tablet (SM-X940). Since v0.60:
+native One UI multi-window drag verified hands-on, expand/collapse twitch
+fixed, smart tuck into the status-bar centre with auto-minimize, a sticky
+live preview in Customize so size/appearance changes are visible while
+editing, and ColorOS-style centre-anchored morph animations (design
+unchanged). Settled CPU 0.0% measured; the settings-closed PSS gate
+remeasure is still owed — not claimed. This repository is the clean-room
 reference implementation and design/test record for the ROM bake. Features are
 claimed done only when their acceptance test in
 [`docs/island-feature-master-list.md`](docs/island-feature-master-list.md)

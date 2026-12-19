@@ -12,6 +12,7 @@ import android.widget.*;
 
 public class MainActivity extends Activity {
     SharedPreferences prefs;float d;
+    FrameLayout pvStage;TextView pvCaption; // v0.65 sticky live preview
     int dp(float v){return (int)(v*d+0.5f);}
     protected void onCreate(Bundle b){
         super.onCreate(b);d=getResources().getDisplayMetrics().density;
@@ -22,6 +23,8 @@ public class MainActivity extends Activity {
         if(getIntent().getBooleanExtra("reply",false)&&IslandService.replyAct!=null){replyUi();return;}
         if(getIntent().getBooleanExtra("torch",false)){torchUi();return;}
         int appTheme=prefs.getInt("app_theme",0);
+        LinearLayout outer=new LinearLayout(this);outer.setOrientation(LinearLayout.VERTICAL);
+        outer.setBackgroundColor(appTheme==1?0xFFF2F4F7:appTheme==2?0xFF000000:0xFF0B0C0E);
         ScrollView scroll=new ScrollView(this);scroll.setBackgroundColor(appTheme==1?0xFFF2F4F7:appTheme==2?0xFF000000:0xFF0B0C0E);
         scroll.setFillViewport(true);
         LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);
@@ -38,7 +41,6 @@ public class MainActivity extends Activity {
         TextView sub=text("Live activities in a floating pill. Tap to expand, swipe to cycle.",15,0xFFA7ADB8,false);
         sub.setLineSpacing(0,1.25f);root.addView(sub);
 
-        root.addView(preview());
         EditText search=new EditText(this);search.setHint("Search settings — try opacity, glow, quiet");
         search.setTextColor(0xFFFFFFFF);search.setHintTextColor(0xFF7C838F);search.setTextSize(15);
         GradientDrawable sg=new GradientDrawable();sg.setColor(0xFF17191D);sg.setCornerRadius(dp(18));search.setBackground(sg);
@@ -127,6 +129,9 @@ public class MainActivity extends Activity {
 
         root.addView(section("Customize — Placement"));
         LinearLayout pl=card();
+        addChoice(pl,"Placement","Smart tuck overlaps the status bar so the pill blocks less of the app","placement_mode",new String[]{"Smart tuck (top centre)","Below status bar","Top left","Top right"},0);
+        addSlider(pl,"Auto-minimize after","Compact pill shrinks out of the way; 0 = never","auto_minimize_secs",0,30,6,"s");
+        addChoice(pl,"Minimized style","What the pill becomes when minimized","minimized_style",new String[]{"Icon + value","Icon only","Hidden until next event"},0);
         addChoice(pl,"Shape preset","Small, normal, large, wide, tall","shape_preset",new String[]{"Small","Normal","Large","Wide","Tall"},1);
         addSwitch(pl,"Auto centre","Keep pill exactly top-centre","auto_center",true);
         addSlider(pl,"Left / right position","Used when auto centre is off","offset_x",-80,80,0,"dp");
@@ -202,6 +207,10 @@ public class MainActivity extends Activity {
         tc.addView(actionRow("Test charging peek","Fire a charging peek now",v->startIsland("peek")));
         tc.addView(divider());
         tc.addView(actionRow("Test expand","Expand the current activity",v->startIsland("expand")));
+        tc.addView(divider());
+        tc.addView(actionRow("Minimize now","Shrink the pill out of the way (tap it to restore)",v->startIsland("minimize")));
+        tc.addView(divider());
+        tc.addView(actionRow("Hide until next event","Swipe up on the pill does the same",v->startIsland("hide")));
         root.addView(tc);
 
         Button start=primary("Start island");start.setOnClickListener(v->startIsland(null));root.addView(start);
@@ -210,7 +219,9 @@ public class MainActivity extends Activity {
         String ver="";try{ver=getPackageManager().getPackageInfo(getPackageName(),0).versionName;}catch(Exception ignored){}
         TextView note=text("Native prototype v"+ver+" · ROM build will pre-grant access and suppress the stock capsule.",12.5f,0xFF7C838F,false);
         note.setGravity(Gravity.CENTER);note.setPadding(dp(12),dp(18),dp(12),0);root.addView(note);
-        setContentView(scroll);
+        outer.addView(preview());
+        outer.addView(scroll,new LinearLayout.LayoutParams(-1,0,1f));
+        setContentView(outer);refreshPreview();
         String auto=getIntent().getStringExtra("auto");
         if(auto!=null&&Settings.canDrawOverlays(this))startIsland(auto.equals("start")?null:auto);
     }
@@ -265,25 +276,100 @@ public class MainActivity extends Activity {
         et.requestFocus();
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
     }
+    // v0.65: sticky LIVE preview. mukto 2026-12-19: editing sliders showed
+    // nothing (island idle-hidden over settings), so size changes were
+    // invisible. This header stays pinned above the scroll list and
+    // re-renders from prefs on every slider/toggle/choice change.
     View preview(){
-        FrameLayout f=new FrameLayout(this);
+        LinearLayout head=new LinearLayout(this);head.setOrientation(LinearLayout.VERTICAL);
+        head.setPadding(dp(16),dp(12),dp(16),dp(8));
+        LinearLayout row=new LinearLayout(this);row.setOrientation(LinearLayout.HORIZONTAL);row.setGravity(Gravity.CENTER_VERTICAL);
+        TextView lab=text("LIVE PREVIEW — changes show here instantly",11.5f,0xFF8AB4F8,true);lab.setLetterSpacing(0.08f);
+        row.addView(lab,new LinearLayout.LayoutParams(0,-2,1f));
+        TextView test=text("Show test island ›",13,0xFF8AB4F8,true);test.setPadding(dp(10),dp(6),dp(2),dp(6));
+        test.setOnClickListener(v->startIsland("testpreview"));
+        row.addView(test);head.addView(row);
+        pvStage=new FrameLayout(this);
         GradientDrawable bg=new GradientDrawable(GradientDrawable.Orientation.TL_BR,new int[]{0xFF172554,0xFF0F172A,0xFF111827});
-        bg.setCornerRadius(dp(28));f.setBackground(bg);
-        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,dp(132));lp.setMargins(0,dp(24),0,dp(8));f.setLayoutParams(lp);
+        bg.setCornerRadius(dp(24));pvStage.setBackground(bg);
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,dp(172));lp.setMargins(0,dp(8),0,dp(4));
+        head.addView(pvStage,lp);
+        pvCaption=text("",12,0xFF9AA1AD,false);pvCaption.setGravity(Gravity.CENTER);
+        head.addView(pvCaption);
+        return head;
+    }
+    int pvAlpha(int pct){return Math.max(0,Math.min(255,Math.round(255*pct/100f)));}
+    GradientDrawable pvBg(int cornerDp,int opacityPct,boolean card){
+        int theme=prefs.getInt("theme",0);boolean glass=prefs.getBoolean("glass",true);
+        int base=!glass?0x000000:theme==1?0x2A2E36:theme==2?0x101114:theme==3?0x14202E:0x000000;
+        GradientDrawable g=new GradientDrawable();
+        if(theme==4){g=new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,new int[]{0xFF1A0533,0xFF000000,0xFF03202B});}
+        else g.setColor((pvAlpha(opacityPct)<<24)|base);
+        g.setCornerRadius(dp(cornerDp));
+        int accent=new int[]{0xFF38BDF8,0xFF6EA8FF,0xFF34D399,0xFFFBBF24,0xFFF472B6,0xFFFFFFFF}[Math.max(0,Math.min(5,prefs.getInt("accent_choice",0)))];
+        if(prefs.getBoolean("glow",false))g.setStroke(Math.max(1,dp(3f*prefs.getInt("glow_strength",60)/100f)),accent);
+        else if(prefs.getBoolean("border",true))g.setStroke(Math.max(1,dp(1)),0x55FFFFFF);
+        return g;
+    }
+    void refreshPreview(){
+        if(pvStage==null)return;
+        pvStage.removeAllViews();
+        float ts=prefs.getInt("text_size",100)/100f;
+        int[] presetW={-24,0,28,52,0},presetH={-4,0,4,0,10};
+        int pr=Math.max(0,Math.min(4,prefs.getInt("shape_preset",1)));
+        int pillW=Math.round((176+(prefs.getBoolean("wide",false)?24:0)+presetW[pr])*prefs.getInt("pill_width",100)/100f);
+        int pillH=Math.round((36+presetH[pr])*prefs.getInt("pill_height",100)/100f);
+        int stageW=Math.min(getResources().getDisplayMetrics().widthPixels-dp(32),dp(640));
+        // compact pill + side bubble, centred as one unit (offset_x shifts it)
+        LinearLayout unit=new LinearLayout(this);unit.setOrientation(LinearLayout.HORIZONTAL);unit.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout pill=new LinearLayout(this);pill.setOrientation(LinearLayout.HORIZONTAL);pill.setGravity(Gravity.CENTER_VERTICAL);
-        pill.setPadding(dp(6),dp(5),dp(16),dp(5));
-        GradientDrawable pg=new GradientDrawable();pg.setColor(0xFF000000);pg.setCornerRadius(dp(24));pg.setStroke(dp(1),0x33FFFFFF);pill.setBackground(pg);
-        TextView art=text("♪",20,0xFFFFFFFF,true);art.setGravity(Gravity.CENTER);
-        GradientDrawable ag=new GradientDrawable(GradientDrawable.Orientation.TL_BR,new int[]{0xFF0EA5E9,0xFF7C3AED});ag.setCornerRadius(dp(14));art.setBackground(ag);
-        pill.addView(art,new LinearLayout.LayoutParams(dp(34),dp(34)));
-        TextView wave=text("▂▅▇▅▃",17,0xFF38BDF8,true);wave.setPadding(dp(58),0,0,0);pill.addView(wave);
-        FrameLayout.LayoutParams pp=new FrameLayout.LayoutParams(dp(196),dp(46),Gravity.TOP|Gravity.CENTER_HORIZONTAL);pp.topMargin=dp(24);f.addView(pill,pp);
-        TextView bubble=text("◷",17,0xFFF59E0B,true);bubble.setGravity(Gravity.CENTER);
-        GradientDrawable bgd=new GradientDrawable();bgd.setShape(GradientDrawable.OVAL);bgd.setColor(0xFF000000);bgd.setStroke(dp(1),0x33FFFFFF);bubble.setBackground(bgd);
-        FrameLayout.LayoutParams bp=new FrameLayout.LayoutParams(dp(42),dp(42),Gravity.TOP|Gravity.CENTER_HORIZONTAL);bp.topMargin=dp(26);bp.leftMargin=dp(104);f.addView(bubble,bp);
-        TextView cap=text("Media  ·  timer waiting",12.5f,0xFFCBD5E1,true);cap.setGravity(Gravity.CENTER);
-        FrameLayout.LayoutParams cp=new FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);cp.bottomMargin=dp(18);f.addView(cap,cp);
-        return f;
+        pill.setPadding(dp(5),dp(4),dp(14),dp(4));
+        pill.setBackground(pvBg(prefs.getInt("corner",19),prefs.getInt("opacity",100),false));
+        int artSz=Math.max(dp(18),dp(pillH)-dp(10));
+        TextView art=text("♪",Math.max(11,15*ts),0xFFFFFFFF,true);art.setGravity(Gravity.CENTER);
+        GradientDrawable ag=new GradientDrawable(GradientDrawable.Orientation.TL_BR,new int[]{0xFF0EA5E9,0xFF7C3AED});
+        ag.setCornerRadius(dp(Math.max(6,prefs.getInt("corner",19)-5)));art.setBackground(ag);
+        pill.addView(art,new LinearLayout.LayoutParams(artSz,artSz));
+        TextView pt=text("Preview song",13.5f*ts,0xFFFFFFFF,true);pt.setSingleLine(true);
+        pt.setPadding(dp(9),0,0,0);pill.addView(pt,new LinearLayout.LayoutParams(0,-2,1f));
+        if(prefs.getBoolean("waveform",true)){
+            TextView wv=text("▂▅▇▅▃",13*ts,0xFF38BDF8,true);wv.setPadding(dp(6),0,0,0);pill.addView(wv);}
+        unit.addView(pill,new LinearLayout.LayoutParams(dp(pillW),dp(pillH)));
+        if(prefs.getBoolean("bubble_show",true)){
+            int bs=prefs.getInt("bubble_size",36);
+            TextView bub=text("◷",14*ts,0xFFF59E0B,true);bub.setGravity(Gravity.CENTER);
+            GradientDrawable bd=new GradientDrawable();bd.setShape(GradientDrawable.OVAL);
+            bd.setColor((pvAlpha(prefs.getInt("bubble_opacity",100))<<24));bd.setStroke(Math.max(1,dp(1)),0x55FFFFFF);
+            bub.setBackground(bd);
+            LinearLayout.LayoutParams bl=new LinearLayout.LayoutParams(dp(bs),dp(bs));
+            bl.leftMargin=dp(prefs.getInt("bubble_gap",2));unit.addView(bub,bl);
+        }
+        FrameLayout.LayoutParams up=new FrameLayout.LayoutParams(-2,-2,Gravity.TOP|Gravity.CENTER_HORIZONTAL);
+        up.topMargin=dp(14)+dp(Math.max(-8,Math.min(30,prefs.getInt("offset_y",0)/2)));
+        if(!prefs.getBoolean("auto_center",true))up.leftMargin=dp(prefs.getInt("offset_x",0));
+        pvStage.addView(unit,up);
+        // expanded card below, scaled like the real card (460dp cap -> fit stage)
+        int cardW=Math.min(stageW-dp(24),Math.round(dp(340)*prefs.getInt("card_width",100)/100f));
+        LinearLayout cardL=new LinearLayout(this);cardL.setOrientation(LinearLayout.VERTICAL);
+        cardL.setPadding(dp(16),dp(12),dp(16),dp(12));
+        cardL.setBackground(pvBg(prefs.getInt("card_corner",28),prefs.getInt("card_opacity",100),true));
+        LinearLayout cr=new LinearLayout(this);cr.setOrientation(LinearLayout.HORIZONTAL);cr.setGravity(Gravity.CENTER_VERTICAL);
+        TextView cart=text("♪",18*ts,0xFFFFFFFF,true);cart.setGravity(Gravity.CENTER);
+        GradientDrawable cag=new GradientDrawable(GradientDrawable.Orientation.TL_BR,new int[]{0xFF0EA5E9,0xFF7C3AED});
+        cag.setCornerRadius(dp(12));cart.setBackground(cag);
+        cr.addView(cart,new LinearLayout.LayoutParams(dp(44),dp(44)));
+        LinearLayout ct=new LinearLayout(this);ct.setOrientation(LinearLayout.VERTICAL);ct.setPadding(dp(12),0,0,0);
+        ct.addView(text("Preview song",16*ts,0xFFFFFFFF,true));
+        ct.addView(text("Preview artist · expanded card",12.5f*ts,0xFFC9CED6,false));
+        cr.addView(ct,new LinearLayout.LayoutParams(0,-2,1f));
+        cr.addView(text("❚❚",15*ts,0xFFFFFFFF,true));
+        cardL.addView(cr);
+        if(prefs.getBoolean("waveform",true)){
+            TextView seek=text("●━━━━▂▅▇▅▃▂▅━━━━",12*ts,0xFF38BDF8,true);seek.setPadding(0,dp(8),0,0);cardL.addView(seek);}
+        FrameLayout.LayoutParams cp2=new FrameLayout.LayoutParams(cardW,-2,Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);
+        cp2.bottomMargin=dp(12);pvStage.addView(cardL,cp2);
+        if(pvCaption!=null)pvCaption.setText("Pill "+pillW+"×"+pillH+"dp · card "+Math.round(cardW/d)+"dp wide · corner "
+            +prefs.getInt("corner",19)+"/"+prefs.getInt("card_corner",28)+"dp · opacity "+prefs.getInt("opacity",100)+"%");
     }
     TextView text(String s,float sp,int color,boolean medium){
         TextView t=new TextView(this);t.setText(s);t.setTextSize(sp);t.setTextColor(color);
@@ -342,7 +428,7 @@ public class MainActivity extends Activity {
         SeekBar sb=new SeekBar(this);sb.setMax(max-min);sb.setProgress(cur-min);
         sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
             public void onProgressChanged(SeekBar s,int pr,boolean u){int v=min+pr;val.setText(v+unit);
-                prefs.edit().putInt(key,v).apply();if(IslandService.inst!=null)IslandService.inst.render(true);}
+                prefs.edit().putInt(key,v).apply();refreshPreview();if(IslandService.inst!=null)IslandService.inst.render(true);}
             public void onStartTrackingTouch(SeekBar s){}
             public void onStopTrackingTouch(SeekBar s){}});
         row.addView(sb);parent.addView(row);}
@@ -356,7 +442,7 @@ public class MainActivity extends Activity {
         int cur=Math.max(0,Math.min(options.length-1,prefs.getInt(key,def)));
         TextView val=text(options[cur]+"  ›",15,0xFF8AB4F8,true);row.addView(val);
         row.setOnClickListener(v->{int n=(prefs.getInt(key,def)+1)%options.length;
-            prefs.edit().putInt(key,n).apply();val.setText(options[n]+"  ›");
+            prefs.edit().putInt(key,n).apply();val.setText(options[n]+"  ›");refreshPreview();
             if(IslandService.inst!=null)IslandService.inst.render(true);});
         parent.addView(row);}
     void addSwitch(LinearLayout parent,String title,String sub,String key,boolean def){
@@ -367,7 +453,7 @@ public class MainActivity extends Activity {
         texts.addView(text(title,16,0xFFFFFFFF,true));texts.addView(text(sub,13,0xFF9AA1AD,false));
         row.addView(texts,new LinearLayout.LayoutParams(0,-2,1f));
         Switch sw=new Switch(this);sw.setChecked(prefs.getBoolean(key,def));
-        sw.setOnCheckedChangeListener((v,checked)->{prefs.edit().putBoolean(key,checked).apply();
+        sw.setOnCheckedChangeListener((v,checked)->{prefs.edit().putBoolean(key,checked).apply();refreshPreview();
             if(IslandService.inst!=null)IslandService.inst.render(true);});
         row.addView(sw);parent.addView(row);
     }

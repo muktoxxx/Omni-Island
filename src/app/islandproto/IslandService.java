@@ -48,6 +48,9 @@ public class IslandService extends Service {
     }
     final java.util.ArrayList<Act> queue=new java.util.ArrayList<>();
     int cur=0;boolean expanded=false,peeking=false;String peekId=null;boolean dragging=false;int dragX=0,dragY=0;
+    // v0.64 placement: smart tuck + auto-minimize/hide so the pill stops
+    // blocking the app underneath (mukto 2026-12-19).
+    boolean minimized=false,hiddenUntilEvent=false;int anchorW=0;
     final Handler h=new Handler(Looper.getMainLooper());
     WindowManager wm;IslandView view;WindowManager.LayoutParams lp;View scrim;boolean scrimShown=false;
     ZoneView zones;boolean zonesShown=false;int dragZone=0; //0 none/cancel 1 left 2 right 3 popup
@@ -72,7 +75,18 @@ public class IslandService extends Service {
     int bgCur=0xFF050607,bgTarget=0xFF050607,accentCur=0xFF6EA8FF,accentTarget=0xFF6EA8FF;
     boolean colorAnim=false;int emotion=0;long emotionUntil=0;
     float wCur,wVel,hCur,hVel,rCur,rVel,wTarget,hTarget,rTarget;
-    boolean spring=false;long lastNs=0,springStartMs=0;long waveStart=System.currentTimeMillis();
+    // Deterministic morph clock (v0.61 twitch fix): width/height/corner
+    // share ONE time-based progress. The old per-axis spring ODE plus
+    // render(false) snapping wCur/hCur to target mid-flight (media pos
+    // tick, battery watts, notification updates) while velocities lived
+    // on made the pill jump, then lurch away from the target = twitch.
+    boolean spring=false;long springStartMs=0,springDurMs=360;
+    float animFromW,animFromH,animFromR,animToW,animToH,animToR;
+    // v0.66 ColorOS animation language (mukto: keep our pill+card, only
+    // animations): directional morph clock + tuck interpolation so the
+    // pill never jumps 11dp when tuck releases on expand/peek.
+    float animT=1f;boolean animGrowing=true;float tuckCur=-1f,animFromTuck=0,animToTuck=0;
+    long waveStart=System.currentTimeMillis();
     long userHoldUntil=0;boolean collapseArmed=false;String lastRenderSig="";String lastMediaSig="";boolean pollScheduled=false;
     String foregroundPkg="";boolean fgPollScheduled=false;long lastFgQuery=0;
     // A1/B1: current overlay window size (fixed while animating, exact when settled)
@@ -183,8 +197,20 @@ public class IslandService extends Service {
 
     public IBinder onBind(Intent i){return null;}
     public int onStartCommand(Intent intent,int flags,int startId){
-        if(intent!=null&&intent.getBooleanExtra("peek",false))peekPower(charging?"Charging":"Battery",charging?"Plugged in":"On battery");
-        if(intent!=null&&intent.getBooleanExtra("expand",false)){expanded=true;render(true);}
+        if(intent!=null&&intent.getBooleanExtra("peek",false)){restoreFromMinimize();peekPower(charging?"Charging":"Battery",charging?"Plugged in":"On battery");}
+        if(intent!=null&&intent.getBooleanExtra("expand",false)){restoreFromMinimize();expanded=true;render(true);}
+        if(intent!=null&&intent.getBooleanExtra("minimize",false))minimizeNow();
+        if(intent!=null&&intent.getBooleanExtra("hide",false))hideUntilEvent();
+        // v0.65 explicit user test from settings preview: real island peeks
+        // ~8s so size/placement can be judged in place, then removes itself.
+        // Only on this button press; idle rules unchanged otherwise.
+        if(intent!=null&&intent.getBooleanExtra("testpreview",false)){
+            restoreFromMinimize();
+            Act a=new Act("testpreview",K_MEDIA,"Preview song","Preview artist");
+            a.glimpse=true;a.ongoing=false;a.accent=0xFF38BDF8;a.prog=40;a.progMax=100;
+            a.expiresAt=System.currentTimeMillis()+8000;
+            upsert(a,true,true);scheduleExpiry(a);
+        }
         h.postDelayed(()->{if(NotifListener.inst!=null)NotifListener.inst.replayActive();},600);
         return START_STICKY;
     }
@@ -206,7 +232,17 @@ public class IslandService extends Service {
         // on this port and washes out the pill. Glass is rendered in-canvas.
         // Window top = status-bar bottom (touch padding starts there);
         // visual pill top = status bar + touchPadT. See touchPadX note.
-        lp.gravity=Gravity.TOP|Gravity.CENTER_HORIZONTAL;lp.y=statusBarPx;
+        // v0.62 twitch root cause (frame capture 2026-12-19): with
+        // CENTER_HORIZONTAL gravity, a window resize is applied by
+        // SurfaceFlinger a frame or two before the recentring, so the
+        // pill (drawn centred in the NEW width) appeared ~490px right
+        // for 3 frames on expand, then snapped back. Fix: gravity LEFT
+        // with a CONSTANT lp.x anchored to a fixed virtual width, and
+        // pillLeft() computed from that same fixed width. Window size
+        // may still change between states, but the pill's local coords
+        // and the window origin never move, so a lagging resize can
+        // only clip, never shift, the pill.
+        lp.gravity=Gravity.TOP|Gravity.LEFT;lp.x=winX();lp.y=statusBarPx;
         view.setElevation(dp(14));
         view.setOnDragListener((v,ev)->{if(ev.getAction()==DragEvent.ACTION_DRAG_ENDED)endNativeDrag();return true;});
         wm.addView(view,lp);
@@ -295,13 +331,18 @@ public class IslandService extends Service {
         if(old!=null){idx=queue.indexOf(old);queue.set(idx,a);}
         else{idx=Math.min(cur+1,queue.size());queue.add(idx,a);
             if(queue.size()>7)for(int i=queue.size()-1;i>=0;i--){Act q=queue.get(i);if(q.kind==K_NOTIF&&i!=cur){queue.remove(i);break;}}}
+        if(old==null||peek)restoreFromMinimize();
         if(a.kind==K_NAV&&!expanded)cur=queue.indexOf(a);else if(focus&&navAct()==null)cur=queue.indexOf(a);enforcePriority();
         if(peek&&!expanded){glowFlashUntil=System.currentTimeMillis()+prefI("glow_flash_ms",900);cur=queue.indexOf(a);peeking=true;peekId=a.id;h.removeCallbacks(peekEnd);h.postDelayed(peekEnd,prefI("peek_secs",4)*1000L);}
         // Updates to an existing activity (download % ticks) must not restart
         // the spring/peeking; diff-guarded render only.
         render(old==null||peek);
     }
+    final Runnable autoCollapse=()->{expanded=false;render(true);};
     final Runnable peekEnd=()->{peeking=false;Act a=peekId!=null?find(peekId):current();peekId=null;if(a==null){render(true);return;}
+        // v0.62: user expanded during peek - peek timer must not delete
+        // the open card (it vanished mid-read = closing twitch).
+        if(expanded){h.removeCallbacks(autoCollapse);int ac=prefI("autocollapse_secs",7);if(ac>0)h.postDelayed(autoCollapse,ac*1000L);return;}
         if(a.kind==K_POWER&&charging){Act m=find("media");
             Act nv=navAct();if(nv!=null)cur=queue.indexOf(nv);else if(m!=null&&mediaPlaying)cur=queue.indexOf(m);render(true);}
         else if(a.kind==K_NOTIF&&a.progMax>0&&a.prog>=0&&a.prog<a.progMax){
@@ -312,7 +353,6 @@ public class IslandService extends Service {
             render(true);}
         else if(a.glimpse||a.kind==K_POWER||(a.kind==K_NOTIF&&!a.ongoing))removeById(a.id);
         else{enforcePriority();render(true);}};
-    final Runnable autoCollapse=()->{expanded=false;render(true);};
     void removeById(String id){Act a=find(id);if(a==null)return;int idx=queue.indexOf(a);queue.remove(idx);if(cur>idx)cur--;render(true);}
     void openApp(boolean popup){openAppMode(popup?Z_POPUP:-1);}
     // mode: -1 fullscreen, Z_LEFT/Z_RIGHT split half, Z_POPUP freeform centre.
@@ -443,7 +483,7 @@ public class IslandService extends Service {
     // Video reference (Short sRDRQi7kMWs): horizontal swipe cycles activities
     // in BOTH compact and expanded states; expanded stays expanded and the
     // card slides to the next activity. Manual hold vs nav pin unchanged.
-    void cycleKeep(int dir){if(queue.size()<2)return;cur=(cur+dir+queue.size())%queue.size();peeking=false;userHoldUntil=System.currentTimeMillis()+15000;render(true);}
+    void cycleKeep(int dir){if(queue.size()<2)return;restoreFromMinimize();cur=(cur+dir+queue.size())%queue.size();peeking=false;userHoldUntil=System.currentTimeMillis()+15000;render(true);}
     Act neighbor(int dir){if(queue.size()<2)return null;return queue.get((cur+dir+queue.size())%queue.size());}
     // Video reference geometry (Short sRDRQi7kMWs, frame-checked v0.48):
     // compact = tiny pill, thumb/icon + short label only, no side bubble;
@@ -472,6 +512,7 @@ public class IslandService extends Service {
     float widthFor(Act a,boolean exp,boolean peek){
         int screenW=getResources().getDisplayMetrics().widthPixels;boolean wide=pref("wide",false);
         if(exp)return expandedCapW(a);
+        if(minimized&&!peek)return dp(prefI("minimized_style",0)==1?44:88);
         if(peek){
             Paint mp=measurePaint;mp.setTypeface(medium());
             mp.setTextSize(dp(15f*scalePref("text_size",100)));
@@ -506,6 +547,7 @@ public class IslandService extends Service {
     float heightFor(Act a,boolean exp,boolean peek){
         if(exp)return expandedCapH(a);
         if(peek)return dp(66)*scalePref("banner_height",100);
+        if(minimized)return dp(30);
         int[] presetH={-4,0,4,0,10};int pr=prefI("shape_preset",1);
         return dp(36+(pr>=0&&pr<presetH.length?presetH[pr]:0))*scalePref("pill_height",100);
     }
@@ -831,6 +873,7 @@ public class IslandService extends Service {
                     else{lastMediaSig=sig;
                     if(old==null)upsert(a,false,mediaPlaying&&!peeking&&!expanded&&navAct()==null&&timerAct()==null);
                     else{queue.set(queue.indexOf(old),a);enforcePriority();render(false);}}
+                    if(changed&&!lastTrackKey.isEmpty())restoreFromMinimize();
                     if(changed&&pref("open_on_song",false)&&mediaPlaying&&!lastTrackKey.isEmpty()){expanded=true;h.postDelayed(()->render(true),350);}
                     lastTrackKey=key;
                     if(changed)setAdaptiveColors(pref("adaptive",true)?darken(mediaAccent):0xFF050607,mediaAccent);
@@ -886,10 +929,53 @@ public class IslandService extends Service {
         Runnable step=new Runnable(){public void run(){
             float t=Math.min(1f,(System.currentTimeMillis()-start)/520f);float e=1f-(1f-t)*(1f-t)*(1f-t);
             bgCur=blend(bf,bgTarget,e);accentCur=blend(af,accentTarget,e);view.invalidate();
-            if(t<1f)h.postDelayed(this,16);else colorAnim=false;}};
-        h.post(step);
+            // Frame-aligned, not a 16ms timer racing the morph frames.
+            if(t<1f)view.postOnAnimation(this);else colorAnim=false;}};
+        view.postOnAnimation(step);
     }
 
+    // ---------- v0.64 smart placement / minimize / hide ----------
+    final Runnable autoMinimize=()->{
+        if(expanded||peeking||minimized||hiddenUntilEvent||!hasActivity())return;
+        Act a=current();
+        if(a.call||a.kind==K_NAV||"recording".equals(a.id))return; // never shrink call/nav/privacy
+        // Smart: on the home screen the pill blocks nothing, stay full;
+        // re-check later in case the user opens an app.
+        String fg=fgCached();
+        if(prefI("placement_mode",0)==0&&fg!=null&&fg.contains("launcher")){
+            h.postDelayed(()->armAutoMinimize(),5000);return;}
+        if(prefI("minimized_style",0)==2)hideUntilEvent();else minimizeNow();
+    };
+    void armAutoMinimize(){
+        h.removeCallbacks(autoMinimize);
+        int secs=prefI("auto_minimize_secs",6);
+        if(secs<=0||expanded||peeking||minimized||hiddenUntilEvent||!hasActivity())return;
+        // HyperOS "less in landscape": video/game landscape shrinks sooner.
+        if(prefI("placement_mode",0)==0&&!portrait())secs=Math.min(secs,3);
+        Act a=current();if(a.call||a.kind==K_NAV||"recording".equals(a.id))return;
+        h.postDelayed(autoMinimize,secs*1000L);
+    }
+    void minimizeNow(){
+        if(expanded||peeking||!hasActivity())return;
+        minimized=true;h.removeCallbacks(autoMinimize);render(true);
+    }
+    void hideUntilEvent(){
+        hiddenUntilEvent=true;minimized=false;expanded=false;peeking=false;
+        h.removeCallbacks(autoMinimize);render(true);
+    }
+    void restoreFromMinimize(){
+        if(minimized||hiddenUntilEvent){minimized=false;hiddenUntilEvent=false;}
+    }
+    int tuckPx(){return tuckCur<0?tuckTargetPx():Math.round(tuckCur);}
+    int tuckTargetPx(){
+        // Smart tuck: compact/minimized pill overlaps the status-bar strip
+        // (centre is empty on this tablet) instead of covering app content
+        // below it. Expanded card stays below the status bar. The lower
+        // half of the pill still receives touches; the ROM/SystemUI build
+        // can live fully inside the status bar.
+        if(prefI("placement_mode",0)!=0||expanded||peeking)return 0;
+        return dp(minimized?16:11);
+    }
     // ---------- geometry / spring ----------
     // A2: no scrim window any more. The island window has FLAG_WATCH_OUTSIDE_TOUCH and
     // collapses on ACTION_OUTSIDE (IslandView.onTouchEvent). The old scrim needed the island
@@ -925,7 +1011,7 @@ public class IslandService extends Service {
         if(prefI("accent_choice",0)>0)accentCur=themeAccent();
         if(!animate&&hasActivity()){
             Act ca=current();Act nx=queue.size()>1?queue.get((cur+1)%queue.size()):null;
-            String sig=ca.id+"|"+ca.title+"|"+ca.sub+"|"+ca.value+"|"+ca.prog+"/"+ca.progMax+"|"+expanded+"|"+peeking+"|"+charging+"|"+battery+"/"+chargeTarget+"|"+mediaPlaying+"|"+queue.size()+"|"+(nx==null?"":nx.id)+"|"+locked+"|"+pref("wide",false)+"|"+(expanded&&ca.kind==K_MEDIA?ca.pos/1000:-1)+"|"+(expanded&&ca.kind==K_POWER?(int)(battWatts()*10):0);
+            String sig=ca.id+"|"+ca.title+"|"+ca.sub+"|"+ca.value+"|"+ca.prog+"/"+ca.progMax+"|"+expanded+"|"+peeking+"|"+charging+"|"+battery+"/"+chargeTarget+"|"+mediaPlaying+"|"+queue.size()+"|"+(nx==null?"":nx.id)+"|"+locked+"|"+minimized+"|"+hiddenUntilEvent+"|"+prefI("placement_mode",0)+"|"+pref("wide",false)+"|"+(expanded&&ca.kind==K_MEDIA?ca.pos/1000:-1)+"|"+(expanded&&ca.kind==K_POWER?(int)(battWatts()*10):0);
             if(sig.equals(lastRenderSig))return;
             lastRenderSig=sig;
         }else lastRenderSig="";
@@ -939,15 +1025,15 @@ public class IslandService extends Service {
         if(pref("home_only",false)||pref("hide_own_app",false)){String fg2=fgCached();
             if(pref("home_only",false)&&fg2!=null&&!fg2.contains("launcher"))homeHide=true;
             if(pref("hide_own_app",false)&&getPackageName().equals(fg2))ownHide=true;}
-        boolean landHide=whenHide||homeHide||ownHide||fsHide||pref("hide_landscape",false)&&getResources().getDisplayMetrics().widthPixels>getResources().getDisplayMetrics().heightPixels;
+        boolean landHide=hiddenUntilEvent||whenHide||homeHide||ownHide||fsHide||pref("hide_landscape",false)&&getResources().getDisplayMetrics().widthPixels>getResources().getDisplayMetrics().heightPixels;
         if(landHide){expanded=false;view.setVisibility(View.GONE);
-            if(lp!=null&&(lp.width!=1||lp.height!=1)){lp.width=1;lp.height=1;lp.x=0;lp.y=0;
+            if(lp!=null&&(lp.width!=1||lp.height!=1)){lp.width=1;lp.height=1;lp.x=winX();lp.y=statusBarPx;
                 if(view.isAttachedToWindow())try{wm.updateViewLayout(view,lp);}catch(Exception ignored){}}
             updateScrim();return;}
         if(!hasActivity()&&!pref("idle_pill",false)){expanded=false;peeking=false;view.setVisibility(View.GONE);
             // Shrink the overlay window itself: a GONE view inside a large
             // retained window would still intercept touches invisibly.
-            if(lp!=null&&(lp.width!=1||lp.height!=1)){lp.width=1;lp.height=1;lp.x=0;lp.y=0;
+            if(lp!=null&&(lp.width!=1||lp.height!=1)){lp.width=1;lp.height=1;lp.x=winX();lp.y=statusBarPx;
                 if(view.isAttachedToWindow())try{wm.updateViewLayout(view,lp);}catch(Exception ignored){}}
             updateScrim();return;}
         view.setVisibility(View.VISIBLE);
@@ -955,25 +1041,72 @@ public class IslandService extends Service {
         Act a=current();
         wTarget=widthFor(a,expanded,peeking);hTarget=heightFor(a,expanded,peeking);
         rTarget=(expanded?dp(prefI("card_corner",28)):peeking?dp(33):dp(prefI("corner",19)));
-        if(animate)startSpring();else{wCur=wTarget;hCur=hTarget;rCur=rTarget;applyGeometry();}
+        // Never snap geometry while a morph/slide is running, even for
+        // render(false) content updates (media position, watts, timer):
+        // retarget the running animation from the current size instead.
+        if(animate||spring)startSpring();
+        else if(view.slideAnimating||view.slideOffset!=0f){/* slide owns wCur/hCur */}
+        else{wCur=wTarget;hCur=hTarget;rCur=rTarget;applyGeometry();}
         updateScrim();
         view.invalidate();
         if(expanded){if(!collapseArmed){collapseArmed=true;int ac=prefI("autocollapse_secs",7);if(ac>0)h.postDelayed(autoCollapse,ac*1000L);}ensureChronoTick();}
         else{collapseArmed=false;h.removeCallbacks(autoCollapse);}
+        armAutoMinimize();
     }
     float measureTitle(Act a){Paint p=measurePaint;p.setTextSize(dp(14));p.setTypeface(medium());
         String s=a.kind==K_IDLE?clockText():a.title;return p.measureText(s==null?"":s);}
-    void startSpring(){if(reducedMotion()){wCur=wTarget;hCur=hTarget;rCur=rTarget;applyGeometry();view.invalidate();return;}if(spring)return;spring=true;lastNs=0;springStartMs=System.currentTimeMillis();applyGeometry();view.postOnAnimation(springStep);}
-    final Runnable springStep=new Runnable(){public void run(){
-        long now=System.nanoTime();float dt=lastNs==0?0.016f:Math.min(0.04f,(now-lastNs)/1e9f);lastNs=now;
-        float k=(expanded?390f:520f)*scalePref("anim_speed",100),damp=2f*(expanded?0.78f:0.86f)*(float)Math.sqrt(k);
-        wVel+=((wTarget-wCur)*k-wVel*damp)*dt;wCur+=wVel*dt;
-        hVel+=((hTarget-hCur)*k-hVel*damp)*dt;hCur+=hVel*dt;
-        rVel+=((rTarget-rCur)*k-rVel*damp)*dt;rCur+=rVel*dt;
+    void startSpring(){
+        if(reducedMotion()){spring=false;animT=1f;tuckCur=tuckTargetPx();wCur=wTarget;hCur=hTarget;rCur=rTarget;applyGeometry();view.invalidate();return;}
+        // Already animating to this exact target: do not restart (a
+        // restart re-captures 'from' and stretches the morph = stutter).
+        if(spring&&Math.abs(animToW-wTarget)<0.5f&&Math.abs(animToH-hTarget)<0.5f&&Math.abs(animToR-rTarget)<0.5f)return;
+        if(Math.abs(wTarget-wCur)<0.5f&&Math.abs(hTarget-hCur)<0.5f&&Math.abs(rTarget-rCur)<0.5f){
+            spring=false;wCur=wTarget;hCur=hTarget;rCur=rTarget;applyGeometry();view.invalidate();return;}
+        animFromW=wCur;animFromH=hCur;animFromR=rCur;
+        animToW=wTarget;animToH=hTarget;animToR=rTarget;
+        animGrowing=(animToH-animFromH)+(animToW-animFromW)>0;
+        if(tuckCur<0)tuckCur=tuckTargetPx();
+        animFromTuck=tuckCur;animToTuck=tuckTargetPx();animT=0f;
+        float dist=Math.max(Math.abs(animToW-animFromW),Math.abs(animToH-animFromH));
+        // ColorOS timing: expand 360ms, collapse 300ms (was 400/340).
+        long base=animGrowing?360:300;
+        // Small retargets (timer width class, title change) stay short.
+        if(dist<dp(40))base=180;
+        springDurMs=Math.max(120,Math.round(base/Math.max(0.4f,scalePref("anim_speed",100))));
+        springStartMs=android.os.SystemClock.uptimeMillis();
+        boolean wasSpring=spring;spring=true;
         applyGeometry();view.invalidate();
-        boolean settled=(Math.abs(wTarget-wCur)<1.5f&&Math.abs(wVel)<25f&&Math.abs(hTarget-hCur)<1.5f&&Math.abs(hVel)<25f)||System.currentTimeMillis()-springStartMs>1500;
-        if(settled){wCur=wTarget;hCur=hTarget;rCur=rTarget;wVel=hVel=rVel=0;spring=false;applyGeometry();view.invalidate();}
-        else view.postOnAnimation(this);
+        if(!wasSpring)view.postOnAnimation(springStep);
+    }
+    // One eased progress for every axis: no axis can run ahead, lag, or
+    // overshoot on its own. Smootherstep: zero velocity at both ends, no
+    // overshoot/bounce at all (bounce read as twitching), identical w/h/r.
+    // Simulated 120Hz/400ms: max width step 17.6dp/frame, end step 0.04dp.
+    static float morphEase(float t){return morphEase(t,true);}
+    // Spring-like ease-out, NO overshoot: blend of smootherstep (gentle
+    // start, soft landing) and ease-out cubic (decisive middle), like
+    // ColorOS. Collapse delays shape 10% so content fades out FIRST,
+    // then the shape shrinks into the exact pill (reverse morph).
+    static float morphEase(float t,boolean growing){
+        if(t<=0f)return 0f;if(t>=1f)return 1f;
+        float u=growing?t:Math.max(0f,(t-0.10f)/0.90f);
+        float smooth=u*u*u*(u*(u*6f-15f)+10f);
+        float out=1f-(1f-u)*(1f-u)*(1f-u);
+        return 0.5f*smooth+0.5f*out;
+    }
+    final Runnable springStep=new Runnable(){public void run(){
+        if(!spring)return;
+        float t=(android.os.SystemClock.uptimeMillis()-springStartMs)/(float)springDurMs;
+        if(t>=1f){wCur=animToW;hCur=animToH;rCur=animToR;wVel=hVel=rVel=0;spring=false;animT=1f;tuckCur=animToTuck;
+            applyGeometry();view.invalidate();return;}
+        animT=t;
+        float e=morphEase(t,animGrowing);
+        tuckCur=animFromTuck+(animToTuck-animFromTuck)*e;
+        wCur=animFromW+(animToW-animFromW)*e;
+        hCur=animFromH+(animToH-animFromH)*e;
+        rCur=animFromR+(animToR-animFromR)*e;
+        applyGeometry();view.invalidate();
+        view.postOnAnimation(this);
     }};
     // mukto 2026-12-19: keep the side app-icon bubble beside the small
     // pill (more convenient on tablet than the video's bracket). Compact
@@ -988,17 +1121,45 @@ public class IslandService extends Service {
     // Bubble is visibly smaller, separated by a real gap, joined only
     // by the liquid neck; both share the pill's vertical axis and the
     // whole unit stays top-centre.
-    int bubbleSize(){if(queue.size()<=1||expanded||peeking||!pref("bubble_show",true))return 0;
-        return Math.max(dp(24),(int)hCur-dp(6));}
+    // Bubble size is the COMPACT pill height, never hCur: during collapse
+    // hCur is still card-sized, so the old hCur-6 bubble ballooned to
+    // ~180dp beside the shrinking pill and blew the window width up.
+    int bubbleReserve(){return Math.max(dp(24),dp(36f*scalePref("pill_height",100))-dp(6));}
+    // v0.62: bubble visibility is morph-gated in drawBubble, not by the
+    // expanded flag (flag flip made it vanish on expand tap and pop in
+    // beside the big card, mid-height, on collapse).
+    int bubbleSize(){if(minimized||queue.size()<=1||!pref("bubble_show",true))return 0;
+        return bubbleReserve();}
     int bubbleGap(){return dp(prefI("bubble_gap",7));}
     float bubbleLeft(){return wCur+bubbleGap();}
-    float unitWidth(){int bw=bubbleSize();return wCur+(bw>0?bubbleGap()+bw:0);}
+    float unitWidth(){int bw=(expanded||peeking)?0:bubbleSize();return wCur+(bw>0?bubbleGap()+bw:0);}
     // B1: the MAIN pill is always exactly top-centre. The window is symmetric about the pill
     // (the bubble side is mirrored as empty space), so the pill no longer jumps sideways when
-    // the bubble appears/disappears. pillLeft() is where the pill is drawn inside the window.
-    int sideW(){int bw=bubbleSize();return bw>0?bubbleGap()+bw:0;}
+    // the bubble appears/disappears. The reserve is held even while expanded/peeking so the
+    // window width formula does not change at the moment the bubble appears on collapse.
+    int sideW(){return queue.size()>1&&pref("bubble_show",true)?bubbleGap()+bubbleReserve():0;}
     int winWidthFor(float w){return (int)Math.ceil(w+2f*sideW())+2*touchPadX();}
-    float pillLeft(){return (winW-wCur)/2f;}
+    // Fixed virtual width (v0.62): the widest the island can ever be in
+    // this orientation. lp.x and pillLeft() are anchored to it and NEVER
+    // change with state, so window resizes cannot shift the pill.
+    int fixedWinW(){
+        int screenW=getResources().getDisplayMetrics().widthPixels;
+        float card=Math.min(screenW-dp(portrait()?32:24),dp(portrait()?460:620)*scalePref("card_width",100));
+        float banner=dp(344)*scalePref("banner_width",100);
+        float pill=dp(272)*scalePref("pill_width",100);
+        float w=Math.max(card,Math.max(banner,pill));
+        int side=pref("bubble_show",true)?bubbleGap()+bubbleReserve():0;
+        return (int)Math.ceil(w+2f*side)+2*touchPadX();
+    }
+    int winX(){int screenW=getResources().getDisplayMetrics().widthPixels;
+        int aw=anchorW>0?anchorW:fixedWinW();
+        int mode=prefI("placement_mode",0);
+        float centre;
+        if(mode==2)centre=dp(14)+unitWidth()/2f;            // top-left
+        else if(mode==3)centre=screenW-dp(14)-unitWidth()/2f; // top-right
+        else centre=screenW/2f+(pref("auto_center",true)?0:dp(prefI("offset_x",0)));
+        return Math.round(centre-aw/2f)+dragX;}
+    float pillLeft(){int aw=anchorW>0?anchorW:fixedWinW();return (aw-wCur)/2f;}
     boolean geomAnimating(){return spring||(view!=null&&(view.slideAnimating||view.slideOffset!=0f));}
     // A1: the window is NOT resized every animation frame any more. While a spring/slide runs it
     // is sized once to the largest size the animation can reach (start, target, +overshoot) and
@@ -1006,12 +1167,31 @@ public class IslandService extends Service {
     // Every updateViewLayout is a WindowManager relayout + surface resize through binder.
     void applyGeometry(){
         if(lp==null)return;
+        // Width is ALWAYS fixedWinW (v0.62): pillLeft() is anchored to
+        // it, so the window must be that wide for the pill to be inside
+        // it. Height may vary: top-anchored, a lagging height resize
+        // only clips the growing card's bottom edge, never shifts it.
+        // Touches in the transparent side areas return false on DOWN.
         int nw,nh;
         if(geomAnimating()){
-            float mw=Math.max(wCur,wTarget)+dp(24),mh=Math.max(hCur,hTarget)+dp(16);
-            nw=Math.max(winW,winWidthFor(mw));nh=Math.max(winH,(int)Math.ceil(mh)+touchPadT()+touchPadB());
-        }else{nw=winWidthFor(wCur);nh=(int)Math.ceil(hCur)+touchPadT()+touchPadB();}
-        int nx=dragX+(pref("auto_center",true)?0:dp(prefI("offset_x",0))), ny=statusBarPx+dragY+dp(prefI("offset_y",0));
+            nw=fixedWinW();
+            float mh=Math.max(hCur,hTarget)+dp(16);
+            nh=Math.max(winH,(int)Math.ceil(mh)+touchPadT()+touchPadB());
+        }else if(minimized&&!expanded&&!peeking){
+            // Settled minimized: shrink the WINDOW to the mini pill so the
+            // transparent card-width area no longer sits over (and eats
+            // touches from) the app underneath. anchorW/pillLeft and lp.x
+            // move together, so the pill's screen position is unchanged.
+            tuckCur=tuckTargetPx();
+            nw=(int)Math.ceil(unitWidth())+2*touchPadX();
+            nh=(int)Math.ceil(hCur)+touchPadT()+touchPadB();
+        }else{
+            tuckCur=tuckTargetPx(); // settled: remember for next morph start
+            nw=fixedWinW();
+            nh=(int)Math.ceil(hCur)+touchPadT()+touchPadB();
+        }
+        anchorW=nw;
+        int nx=winX(), ny=statusBarPx-tuckPx()+dragY+dp(prefI("offset_y",0));
         boolean changed=lp.width!=nw||lp.height!=nh||lp.x!=nx||lp.y!=ny;
         winW=nw;winH=nh;
         if(changed){lp.width=nw;lp.height=nh;lp.x=nx;lp.y=ny;
@@ -1019,7 +1199,7 @@ public class IslandService extends Service {
             if(view!=null)view.requestLayout();}
     }
     public void onConfigurationChanged(android.content.res.Configuration c){
-        super.onConfigurationChanged(c);density=getResources().getDisplayMetrics().density;km=getSystemService(KeyguardManager.class);computeStatusBar();render(false);
+        super.onConfigurationChanged(c);density=getResources().getDisplayMetrics().density;km=getSystemService(KeyguardManager.class);computeStatusBar();anchorW=0;winH=0;render(true);
     }
     int dp(float v){return (int)(v*density+0.5f);}
     String clockText(){return android.text.format.DateFormat.format("HH:mm",new java.util.Date()).toString();}
@@ -1083,6 +1263,14 @@ public class IslandService extends Service {
         final Paint text=new Paint(Paint.ANTI_ALIAS_FLAG);
         final RectF rect=new RectF(),tmp=new RectF();final Path wavePath=new Path(),hillPath=new Path();
         float downX,downY;long downT;boolean swiped;boolean longPressed;boolean pressed;float pressScale=1f;boolean wasExpanded;
+        long pressAnimAt=0;float pressFrom=1f,pressTo=1f;boolean pressAnimScheduled=false;
+        void setPressState(boolean p){
+            if(pressed==p&&pressTo==(p?0.965f:1f))return;
+            pressed=p;pressFrom=pressScale;pressTo=p?0.965f:1f;
+            pressAnimAt=android.os.SystemClock.uptimeMillis();
+            if(!pressAnimScheduled){pressAnimScheduled=true;postOnAnimation(()->{pressAnimScheduled=false;invalidate();});}
+            invalidate();
+        }
         // Finger-tracking swipe (video reference): content follows the
         // finger, neighbour slides in, pill elastically morphs width/height
         // toward the neighbour, velocity/threshold commits, else springs back.
@@ -1091,7 +1279,7 @@ public class IslandService extends Service {
         int axisLock=0; //0 none 1 horizontal 2 vertical
         boolean slideAnimating=false,thresholdHaptic=false,waveTickScheduled=false;
         float baseW=0f,baseH=0f,slideSpan=0f;long bubblePopAt=0;
-        final Runnable longPress=()->{if(!swiped&&!dragging&&!nativeDragging&&dragHasApp()){longPressed=true;startNativeDrag();}};
+        final Runnable longPress=()->{if(!swiped&&!dragging&&!nativeDragging&&dragHasApp()){longPressed=true;restoreFromMinimize();startNativeDrag();}};
         IslandView(Context c){super(c);setLayerType(LAYER_TYPE_HARDWARE,null);}
         // Stability: an exception while drawing/handling touch is logged and the island recovers
         // (collapses) instead of crashing the service.
@@ -1103,9 +1291,16 @@ public class IslandService extends Service {
         protected void onDraw(Canvas canvas){
             if(!hasActivity()&&!pref("idle_pill",false))return;
             canvas.translate(pillLeft(),touchPadT());
-            float target=pressed?0.965f:1f;
-            if(Math.abs(pressScale-target)>0.001f){pressScale+=(target-pressScale)*0.35f;postInvalidateDelayed(16);}
-            else pressScale=target;
+            // Time-based press squash: the old per-draw 0.35 step ran at
+            // whatever rate unrelated invalidates (wave tick, colour anim)
+            // happened to draw, so the squash speed twitched randomly.
+            if(pressScale!=pressTo){
+                float pt=Math.min(1f,(android.os.SystemClock.uptimeMillis()-pressAnimAt)/90f);
+                float pe=1f-(1f-pt)*(1f-pt);
+                pressScale=pressFrom+(pressTo-pressFrom)*pe;
+                if(pt<1f&&!pressAnimScheduled){pressAnimScheduled=true;
+                    postOnAnimation(()->{pressAnimScheduled=false;invalidate();});}
+            }
             if(pressScale!=1f)canvas.scale(pressScale,pressScale,wCur/2f,hCur/2f);
             Act a=current();float W=wCur,H=hCur;
             // Morph normalised to THIS card's expanded height (charging
@@ -1116,12 +1311,14 @@ public class IslandService extends Service {
             // shadow
             paint.setShader(null);paint.setColor(0x40000000);
             rect.set(dp(1),dp(3),W-dp(1),H+dp(1));canvas.drawRoundRect(rect,rCur,rCur,paint);
-            if(bubbleSize()>0)canvas.drawCircle(bubbleLeft()+bubbleSize()/2f,H/2f+dp(2),bubbleSize()/2f,paint);
+            if(bubbleSize()>0&&morph<0.25f)canvas.drawCircle(bubbleLeft()+bubbleSize()/2f,Math.min(H,dp(36)*scalePref("pill_height",100))/2f+dp(2),bubbleSize()/2f,paint);
             paint.setAlpha(255);
             // glass body: adaptive-tinted dark gradient
             int theme=prefI("theme",0); //0 Black 1 Glass 2 Minimal 3 Samsung 4 RGB
-            int top=!pref("glass",true)||theme==0?0xFF000000:theme==2?0xFF0A0A0C:theme==3?blend(0xFF101828,accentCur,0.18f):theme==4?blend(0xFF160A24,themeAccent(),0.25f):(expanded||peeking?0xFF191A1D:0xFF000000);
-            int bottom=!pref("glass",true)||theme==0?0xFF000000:theme==2?0xFF050506:theme==3?0xFF0B1220:theme==4?0xFF0A0618:(expanded||peeking?0xFF141518:0xFF000000);
+            // Body colour blends with morph, never flips at tap (v0.62).
+            float bodyM=peeking?1f:morph;
+            int top=!pref("glass",true)||theme==0?0xFF000000:theme==2?0xFF0A0A0C:theme==3?blend(0xFF101828,accentCur,0.18f):theme==4?blend(0xFF160A24,themeAccent(),0.25f):blend(0xFF000000,0xFF191A1D,bodyM);
+            int bottom=!pref("glass",true)||theme==0?0xFF000000:theme==2?0xFF050506:theme==3?0xFF0B1220:theme==4?0xFF0A0618:blend(0xFF000000,0xFF141518,bodyM);
             int bodyAlpha=(int)(255*scalePref(expanded?"card_opacity":"opacity",100));
             // Video: expanded stopwatch/timer is a WHITE card. Blend the
             // black pill into it over the morph (glass off stays black).
@@ -1216,7 +1413,7 @@ public class IslandService extends Service {
                     drawContent(canvas,nb,W,H,morph,big);canvas.restore();}
                 canvas.restore();
             }else drawContent(canvas,a,W,H,morph,big);
-            if(!expanded&&!peeking)drawBubble(canvas);
+            if(!peeking&&morph<0.25f)drawBubble(canvas,morph);
             
             // Single guarded tick chain: unguarded postInvalidateDelayed
             // here multiplied chains on every external invalidate
@@ -1230,7 +1427,28 @@ public class IslandService extends Service {
         }
         float clamp(float v,float lo,float hi){return Math.max(lo,Math.min(hi,v));}
         void drawContent(Canvas c,Act a,float W,float H,float morph,boolean big){
-            if(peeking)drawCompact(c,a,W,H,true);
+            if(peeking||(minimized&&spring)){
+                // Peek/minimize/restore ride the same morph clock: content
+                // cross-fades with shape instead of popping at flag flip.
+                if(spring){float fa=animGrowing?clamp(0.25f+animT/0.75f,0f,1f):clamp(1f-animT*0.7f,0.3f,1f);
+                    c.saveLayerAlpha(0,0,W,H,(int)(255*fa));drawCompact(c,a,W,H,peeking);c.restore();return;}
+                drawCompact(c,a,W,H,peeking);return;}
+            // Crossfade (v0.62): compact content used to vanish the
+            // instant expanded flipped (empty black pill growing), and
+            // pop back at H<=42dp on collapse. Now compact fades out
+            // over the first half of the morph, anchored to the top row
+            // (never drifting down with H), expanded fades in over it.
+            if(morph>0.02f&&morph<0.98f){
+                float ca=spring&&!animGrowing?clamp((animT-0.50f)/0.45f,0f,1f):clamp(1f-morph*2.6f,0f,1f); // collapse: compact returns only after card content faded
+                if(ca>0.02f){
+                    c.save();Path cc=new Path();rect.set(0,0,W,H);
+                    cc.addRoundRect(rect,rCur,rCur,Path.Direction.CW);c.clipPath(cc);
+                    c.saveLayerAlpha(0,0,W,H,(int)(255*ca));
+                    drawCompact(c,a,W,Math.min(H,dp(36)*scalePref("pill_height",100)),false);
+                    c.restore();c.restore();
+                }
+                drawExpanded(c,a,W,H,morph);
+            }
             else if(expanded||(wasExpanded&&H>dp(42)))drawExpanded(c,a,W,H,morph);
             else drawCompact(c,a,W,H,big);
         }
@@ -1238,7 +1456,7 @@ public class IslandService extends Service {
         // the way (then swaps activity, expanded state kept), cancel springs
         // back to centre. Width/height morph rides the same progress.
         void settleSlide(final boolean commit,final int dir){
-            if(slideAnimating)return;slideAnimating=true;
+            if(slideAnimating)return;slideAnimating=true;spring=false; // slide owns wCur/hCur now
             final float from=slideOffset,fromW=wCur,fromH=hCur;
             Act nb=neighbor(dir);
             final float to=commit?-dir*(slideVertical?fromH:fromW):0f;
@@ -1262,6 +1480,24 @@ public class IslandService extends Service {
         }
         void drawCompact(Canvas c,Act a,float W,float H,boolean peek){
             if(a.kind==K_TIMER)a.value=fmtChrono(chronoValueMs(a))+(a.chronoRunning?"":" ⏸");
+            if(minimized&&!peek){
+                float iconS=dp(22),cy2=H/2f;
+                if(a.kind==K_MEDIA)drawLead(c,a,dp(4),cy2-iconS/2,iconS,iconS/2);
+                else drawLead(c,a,dp(4),cy2-iconS/2,iconS,dp(8));
+                if(prefI("minimized_style",0)!=1){
+                    String v=a.kind==K_MEDIA?fmtTime(livePos(a))
+                        :(a.value!=null&&!a.value.isEmpty()?a.value:a.title);
+                    drawText(c,v,dp(4)+iconS+dp(6),cy2+dp(4.5f),12f,
+                        a.kind==K_TIMER?0xFFFBBF24:accentCur,true,W-dp(4)-iconS-dp(12));
+                }
+                float wf=compactWaveFrac(a);
+                if(wf>-2f&&pref("waveform",true)){
+                    c.save();Path clip=new Path();rect.set(0,0,W,H);
+                    clip.addRoundRect(rect,H/2,H/2,Path.Direction.CW);c.clipPath(clip);
+                    drawFlowWave(c,dp(3),H,W-dp(6),dp(4),wf,a.accent);c.restore();
+                }
+                return;
+            }
             float pad=peek?dp(13):dp(5);float iconS=peek?dp(40):dp(26);
             float cy=H/2f;
             // UI.md §3.1/3.2: ONE bottom-edge hills wave for every live or
@@ -1312,15 +1548,25 @@ public class IslandService extends Service {
         float expandedWidth(Act a){return expandedCapW(a);}
         float expandedHeight(Act a){return expandedCapH(a);}
         void drawExpanded(Canvas c,Act a,float W,float H,float morph){
-            int alpha=(int)(255*clamp(morph/0.55f,0,1));
+            // Delayed fade (v0.62): compact content owns morph 0..0.3,
+            // expanded fades in 0.25..0.75 - no double-drawn ghost text.
+            // ColorOS staging: expand = content cross-fades IN during
+            // growth (morph .10-.65); collapse = content fades OUT first
+            // (animT 0-.45) while shape is still near card size.
+            int alpha=spring&&!animGrowing?(int)(255*clamp(1f-animT/0.45f,0f,1f))
+                :(int)(255*clamp((morph-0.10f)/0.55f,0,1));
+            if(alpha<=0)return;
             // Layer only mid-morph: steady expanded redraws (wave tick)
             // must not allocate a full-card GPU layer every frame.
             if(alpha<255)c.saveLayerAlpha(0,0,W,H,alpha);else c.save();
-            // Draw the final layout once, scaled to the morphing card:
-            // percent/watts/ETA/marker keep their relative places, so
-            // nothing overlaps mid-animation.
+            // Reveal, don't squish (v0.62): final layout drawn at final
+            // size, clipped to the morphing card. Text/icon never move
+            // or distort; the growing card simply uncovers them. The old
+            // non-uniform scale made every glyph crawl = twitching.
             float eW=expandedWidth(a),eH=expandedHeight(a);
-            c.scale(W/eW,H/eH);W=eW;H=eH;
+            Path reveal=new Path();rect.set(0,0,W,H);
+            reveal.addRoundRect(rect,rCur,rCur,Path.Direction.CW);c.clipPath(reveal);
+            W=eW;H=eH;
             float pad=dp(18);
             if(a.kind==K_MEDIA){
                 // Photo layout (mukto 2026-12-19): album art is the card
@@ -1853,8 +2099,8 @@ public class IslandService extends Service {
             c.drawCircle(cx+r*0.58f,cy+r*0.22f,r*0.16f,paint);
         }
         float bs0(){int b=bubbleSize();return b>0?b:hCur;}
-        void drawBubble(Canvas c){
-            if(queue.size()<2||expanded||!pref("bubble_show",true))return;Act next=queue.get((cur+1)%queue.size());
+        void drawBubble(Canvas c,float morph){
+            if(minimized||queue.size()<2||!pref("bubble_show",true))return;Act next=queue.get((cur+1)%queue.size());
             // Swipe-left emergence: bubble swells + neck thickens while
             // its icon transfers into the pill (fades as it arrives).
             float span=slideSpan>0?slideSpan:wCur;
@@ -1866,18 +2112,19 @@ public class IslandService extends Service {
             float pop=1f;long popAge=System.currentTimeMillis()-bubblePopAt;
             if(popAge>=0&&popAge<340){float t=popAge/340f;
                 pop=0.55f+0.45f*(1f-(1f-t)*(1f-t)*(1f-t))+0.08f*(float)Math.sin(t*Math.PI)*(1f-t);
-                postInvalidateDelayed(16);}
-            float bs=bs0()*merge*pop,x=bubbleLeft()-(bs-bs0())/2,y=(hCur-bs)/2;
+                postInvalidateOnAnimation();}
+            float fade=clamp(1f-morph/0.25f,0f,1f);
+            float bs=bs0()*merge*pop*(0.6f+0.4f*fade),x=bubbleLeft()+(bs0()-bs)/2,y=Math.min(hCur,dp(36)*scalePref("pill_height",100))/2f-bs/2;
             // SAME material as pill body (theme/glass/opacity): opaque
             // black bubble beside a glass pill was the photo mismatch.
             int theme=prefI("theme",0);
             int top=!pref("glass",true)||theme==0?0xFF000000:theme==2?0xFF0A0A0C:theme==3?blend(0xFF101828,accentCur,0.18f):theme==4?blend(0xFF160A24,themeAccent(),0.25f):0xFF000000;
             int bot=!pref("glass",true)||theme==0?0xFF000000:theme==2?0xFF050506:theme==3?0xFF0B1220:theme==4?0xFF0A0618:0xFF000000;
-            int ba=(int)(255*scalePref("opacity",100)*scalePref("bubble_opacity",100));
+            int ba=(int)(255*scalePref("opacity",100)*scalePref("bubble_opacity",100)*fade);
             paint.setShader(new LinearGradient(0,y,0,y+bs,new int[]{alpha(top,ba),alpha(bot,ba)},null,Shader.TileMode.CLAMP));
             // Symmetric liquid neck: mirrored concave curves top/bottom,
             // centred on pill axis, thickens mid-swipe.
-            float cy=hCur/2f,nh=bs*(0.26f+0.16f*(float)Math.sin(prog*Math.PI));
+            float cy=y+bs/2f,nh=bs*(0.26f+0.16f*(float)Math.sin(prog*Math.PI));
             float px=wCur-dp(8),bx=x+bs*0.30f,mx=(px+bx)/2f;
             Path neck=new Path();
             neck.moveTo(px,cy-nh);neck.quadTo(mx,cy-nh*0.42f,bx,cy-nh*0.88f);
@@ -1917,9 +2164,10 @@ public class IslandService extends Service {
                 case MotionEvent.ACTION_DOWN:
                     // B1: the window is symmetric about the pill, so the mirrored side is empty -
                     // a touch there (or in the animation margin) must not expand the island.
-                    if(x<-dp(10)||x>unitWidth()+dp(10)){if(expanded&&pref("tap_outside",true)){expanded=false;render(true);}return false;}
+                    if(x<-dp(10)||x>unitWidth()+dp(10)||y<-dp(10)||y>hCur+dp(16)){if(expanded&&pref("tap_outside",true)){expanded=false;render(true);}return false;}
+                    h.removeCallbacks(autoMinimize);
                     downX=e.getRawX();downY=e.getRawY();downT=System.currentTimeMillis();
-                    swiped=false;longPressed=false;pressed=true;axisLock=0;thresholdHaptic=false;slideVertical=false;
+                    swiped=false;longPressed=false;setPressState(true);axisLock=0;thresholdHaptic=false;slideVertical=false;
                     slideVel=0f;lastMoveX=e.getRawX();lastMoveY=e.getRawY();lastMoveT=downT;baseW=wCur;baseH=hCur;slideSpan=expanded?baseH:baseW;
                     // Long-press drag was dead code: runnable existed but
                     // was never scheduled. Schedule it; any axis-locked
@@ -1976,12 +2224,12 @@ public class IslandService extends Service {
                     }
                     return true;}
                 case MotionEvent.ACTION_CANCEL:{
-                    pressed=false;invalidate();h.removeCallbacks(longPress);
+                    setPressState(false);h.removeCallbacks(longPress);
                     if(dragging){dragging=false;dragX=0;dragY=0;dragZone=0;hideZones();applyGeometry();render(true);}
                     else if(slideOffset!=0f)settleSlide(false,slideOffset<0?1:-1);
                     axisLock=0;return true;}
                 case MotionEvent.ACTION_UP:{
-                    pressed=false;invalidate();h.removeCallbacks(longPress);
+                    setPressState(false);h.removeCallbacks(longPress);
                     float dx=e.getRawX()-downX,dy=e.getRawY()-downY;
                     if(dragging){endDrag(e.getRawX(),e.getRawY());axisLock=0;return true;}
                     if((axisLock==1||slideVertical)&&slideOffset!=0f){
@@ -1998,17 +2246,20 @@ public class IslandService extends Service {
                         settleSlide(commit,dir);axisLock=0;return true;
                     }
                     if(axisLock==2&&dy<-dp(34)&&!slideVertical){
-                        // Swipe up: expanded collapses (video), compact
-                        // dismisses only dismissible activities.
+                        // Swipe up: expanded collapses (video). Compact
+                        // minimizes out of the way; swipe up again while
+                        // minimized hides until the next event.
                         if(expanded){expanded=false;render(true);}
-                        else dismissCurrent();
+                        else if(!minimized)minimizeNow();
+                        else hideUntilEvent();
                         axisLock=0;return true;
                     }
                     axisLock=0;
                     if(queue.size()>1&&!expanded&&x>wCur+bubbleGap()/2f){slideSpan=wCur;slideOffset=-dp(2);settleSlide(true,1);return true;}
                     if(expanded){handleExpandedTap(x,y);return true;}
                     if(System.currentTimeMillis()-downT<400){IslandService.this.haptic(this,HapticFeedbackConstants.VIRTUAL_KEY);
-                        if(prefI("tap_action",0)==1&&dragHasApp())openApp(false);else{expanded=!expanded;peeking=false;render(true);}}
+                        if(minimized){restoreFromMinimize();render(true);}
+                        else if(prefI("tap_action",0)==1&&dragHasApp())openApp(false);else{expanded=!expanded;peeking=false;render(true);}}
                     return true;}
             }
             return true;
