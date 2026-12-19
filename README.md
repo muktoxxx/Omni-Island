@@ -8,11 +8,11 @@ Author: mukto
 
 ## Status
 
-Prototype `IslandProto` — v0.59 installed on tablet (SM-X940). v0.58 fixed
-portrait expanded-card sizing and connecting-pill geometry; v0.59 fixes
-multi-window drag (portrait drop zones, long-press drag scheduling,
-expanded deep pull-down, popup task flags, visible failure toast).
-Drag-to-split/popup hands-on verification is still pending — not claimed. This repository is the clean-room
+Prototype `IslandProto` — v0.60 installed on tablet (SM-X940). v0.60 applies
+review fixes: native One UI multi-window drag (long-press pill/card, system
+drop UI, no custom zones), call priority, smooth media position, no
+per-frame window resize, no constant polling, callback cleanup, outside-tap
+collapse. Native drag hands-on verification is still pending — not claimed. This repository is the clean-room
 reference implementation and design/test record for the ROM bake. Features are
 claimed done only when their acceptance test in
 [`docs/island-feature-master-list.md`](docs/island-feature-master-list.md)

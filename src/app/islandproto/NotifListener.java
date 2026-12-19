@@ -11,7 +11,8 @@ import android.service.notification.StatusBarNotification;
 
 public class NotifListener extends NotificationListenerService {
     static NotifListener inst;
-    void replayActive(){try{StatusBarNotification[] all=getActiveNotifications();IslandService.unreadCount=all==null?0:all.length;for(StatusBarNotification sbn:all)onNotificationPosted(sbn);}catch(Exception ignored){}}
+    static final java.util.HashMap<String,String> lastSig = new java.util.HashMap<>();
+    void replayActive(){lastSig.clear();try{StatusBarNotification[] all=getActiveNotifications();IslandService.unreadCount=all==null?0:all.length;for(StatusBarNotification sbn:all)onNotificationPosted(sbn);}catch(Exception ignored){}}
     public void onListenerConnected() { inst=this;
         // Auto-start after reinstall/update (service does not restart on
         // its own): unless the user explicitly stopped the island.
@@ -50,6 +51,15 @@ public class NotifListener extends NotificationListenerService {
         if (t.toString().contains("displaying over other apps")) return;
         CharSequence text = e.getCharSequence(Notification.EXTRA_TEXT);
         if (text == null) text = e.getCharSequence(Notification.EXTRA_BIG_TEXT);
+        // A7: Samsung Clock reposts every second with identical content. Skip before decoding the
+        // large icon (a new bitmap every second) - showNotif would drop it as identical anyway.
+        StringBuilder sig = new StringBuilder().append(t).append('|').append(text).append('|')
+                .append(e.getInt(Notification.EXTRA_PROGRESS, -1)).append('/').append(e.getInt(Notification.EXTRA_PROGRESS_MAX, 0))
+                .append('|').append(sbn.isOngoing()).append('|').append(n.category);
+        if (n.actions != null) for (Notification.Action act : n.actions) sig.append('|').append(act.title);
+        String sigS = sig.toString();
+        if (sigS.equals(lastSig.get(sbn.getKey()))) return;
+        lastSig.put(sbn.getKey(), sigS);
         Bitmap icon = null;
         try {
             Icon large = n.getLargeIcon();
@@ -105,6 +115,7 @@ public class NotifListener extends NotificationListenerService {
     }
     public void onListenerDisconnected(){inst=null;}
     public void onNotificationRemoved(StatusBarNotification sbn) {
+        lastSig.remove(sbn.getKey());
         if (IslandService.inst != null) IslandService.inst.removeNotif(sbn.getKey());
     }
 }
